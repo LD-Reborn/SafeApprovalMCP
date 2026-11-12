@@ -154,27 +154,39 @@ def norm_emoji(key: str) -> str:
 
 
 SECRET_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,40}$")
-SECRET_DETECT_RE = re.compile(r"\$\{?([A-Za-z_][A-Za-z0-9_]{0,40})?\}?")
 
 
-def normalize_secret_names(names, argv: list[str] | None = None) -> list[str]:
-    """Declared + auto-detected ($VAR / ${VAR}) secret placeholders."""
+def normalize_secret_names(names) -> tuple[list[str], dict[str, str]]:
+    """Explicitly declared secret variables — name + optional hint.
+
+    Entries are plain names ("GIT_TOKEN"), "NAME: explanation" strings or
+    {"name": ..., "hint": ...} dicts. $VAR references in the command are
+    NOT auto-detected: only what the agent explicitly declares shows up
+    as an input field on the approval page (shell locals like $rc would
+    otherwise be mistaken for secrets). The hint tells the approver what
+    value that variable is meant to receive; it travels unencrypted as
+    page metadata, so it must never contain the secret itself.
+    """
     out: list[str] = []
+    hints: dict[str, str] = {}
 
-    def add(n: object) -> None:
+    def add(n: object, hint: object = "") -> None:
         n = str(n or "").strip()
-        if SECRET_NAME_RE.fullmatch(n) and n not in out:
-            out.append(n)
+        if not SECRET_NAME_RE.fullmatch(n) or n in out:
+            return
+        out.append(n)
+        h = re.sub(r"[\x00-\x1f\x7f]+", " ", str(hint or "")).strip()[:200]
+        if h:
+            hints[n] = h
 
     if isinstance(names, (list, tuple)):
         for n in names:
-            add(n)
-    for a in (argv or []):
-        if isinstance(a, str) and "$" in a:
-            for m in SECRET_DETECT_RE.finditer(a):
-                if m.group(1):
-                    add(m.group(1))
-    return out[:12]
+            if isinstance(n, dict):
+                add(n.get("name"), n.get("hint"))
+                continue
+            head, sep, tail = str(n or "").partition(":")
+            add(head, tail if sep else "")
+    return out[:12], hints
 
 
 def verify_login_password(user: str, password: str) -> bool:
@@ -373,12 +385,14 @@ class ClientGone(Exception):
 
 class PendingRequest:
     def __init__(self, request_id: str, argv: list[str], reason: str,
-                 timeout_s, secret_names: list[str] | None = None):
+                 timeout_s, secret_names: list[str] | None = None,
+                 secret_hints: dict[str, str] | None = None):
         self.id = request_id
         self.argv = argv
         self.reason = reason
         self.timeout_s = timeout_s
         self.secret_names = secret_names or []
+        self.secret_hints = secret_hints or {}
         self.ts = utc_stamp()
         self.cancel = threading.Event()
         # base64url SPKI of the page's ephemeral result key (set from the
@@ -773,7 +787,8 @@ class Daemon:
                 self.grants.pop(gkey, None)
 
         try:
-            url, key = ch.register(p.id, cmd, p.reason, p.secret_names, ttl)
+            url, key = ch.register(p.id, cmd, p.reason, p.secret_names, ttl,
+                                   secret_hints=p.secret_hints)
         except Exception as exc:
             if cfg.get("fallback_matrix_approve"):
                 log(f"{p.id}: relay register failed ({exc}); "
@@ -1119,14 +1134,15 @@ class Handler(socketserver.StreamRequestHandler):
             return
         request_id = ("s-" + datetime.now().strftime("%Y%m%d-%H%M%S")
                       + "-" + os.urandom(2).hex())
-        secret_names = normalize_secret_names(msg.get("secret_vars"), argv)
+        secret_names, secret_hints = normalize_secret_names(
+            msg.get("secret_vars"))
         if sum(len(a) for a in argv) > 8000:
             self.reply({"result": {"ok": False, "status": "error",
                                    "detail": "command too long for the "
                                              "approval page (>8000 chars)"}})
             return
         p = PendingRequest(request_id, argv, str(msg.get("reason") or ""),
-                           msg.get("timeout_s"), secret_names)
+                           msg.get("timeout_s"), secret_names, secret_hints)
         with app.lock:
             if len(app.pending) >= int(app.cfg.get("max_pending") or 5):
                 self.reply({"result": {
@@ -1276,10 +1292,12 @@ def serve() -> None:
             "Matrix: they read the command there and approve with their "
             "password (end-to-end encrypted). 👎/no on the Matrix message "
             "denies; 👍 no longer approves. Never put secrets in command or "
-            "reason — if a command needs one, list the variable name in "
-            "secret_vars; the user types the value on the approval page and "
-            "it is injected as an env var at exec time only (never visible "
-            "to you). Put a short human-readable reason in every call."
+            "reason — if a command needs one, declare it in secret_vars "
+            "(\"NAME\" or \"NAME: what the user should provide\"); only "
+            "declared variables appear on the approval page, where the user "
+            "types the value and it is injected as an env var at exec time "
+            "only (never visible to you). Put a short human-readable reason "
+            "in every call."
         ),
     )
 
@@ -1298,9 +1316,12 @@ def serve() -> None:
             command: argv list (preferred) or shell string.
             reason: short human explanation shown on the approval page.
             timeout_s: max runtime of the command (default from config).
-            secret_vars: names the command needs as $VARS; the user enters
-                their values encrypted on the approval page. $NAME in a
-                shell command is detected automatically.
+            secret_vars: explicitly declared env vars the command needs, as
+                "NAME" or "NAME: short explanation of what to provide" (a
+                dict {"name": ..., "hint": ...} also works). Only declared
+                names become input fields — $VARS mentioned in the command
+                are NOT auto-detected. The explanation is displayed at the
+                matching input field; never put the secret itself in it.
         """
         return tool_sudo_run(command, reason=reason, timeout_s=timeout_s,
                              secret_vars=secret_vars)

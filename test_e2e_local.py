@@ -130,7 +130,8 @@ def main() -> int:
     check("channel connected", ch.connected)
 
     url, key = ch.register("s-e2e-1", "systemctl restart foo",
-                           "unit reloaded", ["GIT_TOKEN"], 300)
+                           "unit reloaded", ["GIT_TOKEN"], 300,
+                           secret_hints={"GIT_TOKEN": "Deploy-Token für git"})
     token = url.split("/r/")[1]
     check("url is fragment form", url.startswith(BASE + "/#/r/")
           and len(token) > 40)
@@ -139,6 +140,8 @@ def main() -> int:
     check("meta 200", st == 200)
     check("meta command", meta.get("command") == "systemctl restart foo")
     check("meta secrets", meta.get("secrets") == ["GIT_TOKEN"])
+    check("meta secret_hints", meta.get("secret_hints")
+          == {"GIT_TOKEN": "Deploy-Token für git"})
     check("meta has pubkey", bool(meta.get("pubkey")))
 
     payload = page_encrypt(meta["pubkey"], {
@@ -265,6 +268,18 @@ def main() -> int:
     time.sleep(0.5)
     st, _ = api("/api/v1/request", tok5)
     check("revoked token -> 404", st == 404)
+
+    print("== 8. secret_vars: declared only + hints ==")
+    import mcp_server
+    names, hints = mcp_server.normalize_secret_names(
+        ["GIT_PASS: sudo password", {"name": "GIT_USER", "hint": "login"},
+         "plain", "$bogus name!", "GIT_PASS"])
+    check("names parsed", names == ["GIT_PASS", "GIT_USER", "plain"],
+          f"(got {names})")
+    check("hints parsed", hints == {"GIT_PASS": "sudo password",
+                                    "GIT_USER": "login"}, f"(got {hints})")
+    names2, hints2 = mcp_server.normalize_secret_names(None)
+    check("no argv auto-detect", names2 == [] and hints2 == {})
 
     ch._stop.set()
     srv.shutdown()

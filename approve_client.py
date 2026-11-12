@@ -235,7 +235,8 @@ class ApproveChannel(threading.Thread):
     usage:
         ch = ApproveChannel(url, psk, client_label)
         ch.start()
-        reg = ch.register(rid, command, reason, secret_names, ttl)
+        reg = ch.register(rid, command, reason, secret_names, ttl,
+                          secret_hints=...)   # name -> approver explanation
         -> returns (url_for_human, key) where key opens the E2EE payload
         ch.wait(rid, timeout) -> decision dicts:
             {"op": "decision", "decision": "approve", "scope": ...,
@@ -270,8 +271,14 @@ class ApproveChannel(threading.Thread):
 
     def register(self, rid: str, command: str, reason: str,
                  secret_names: list[str], ttl_s: int,
+                 secret_hints: dict[str, str] | None = None,
                  connect_timeout: float = 10.0) -> tuple[str, object]:
-        """Returns (approval_url_without_token_check, key). Raises ChannelError."""
+        """Returns (approval_url_without_token_check, key). Raises ChannelError.
+
+        secret_hints maps a declared secret name to a short explanation
+        shown to the approver at that input field (display metadata only,
+        never the secret itself).
+        """
         if not self._connected.wait(connect_timeout):
             raise ChannelError("approval channel not connected")
         key, spki = generate_request_key()
@@ -283,6 +290,7 @@ class ApproveChannel(threading.Thread):
         try:
             self._send({"op": "register", "id": rid, "command": command,
                         "reason": reason, "secrets": secret_names,
+                        "secret_hints": dict(secret_hints or {}),
                         "pubkey": spki, "ttl": int(ttl_s),
                         "client": self.label})
         except ChannelError:

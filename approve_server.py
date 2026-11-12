@@ -442,6 +442,7 @@ class Handler(BaseHTTPRequestHandler):
             "reason": e.meta.get("reason", ""),
             "client": e.meta.get("client", ""),
             "secrets": e.meta.get("secrets", []),
+            "secret_hints": e.meta.get("secret_hints", {}),
             "pubkey": e.pubkey,
             "expires_in": max(0, int(e.expires - time.time())),
             "same_cmd_minutes": int(REGISTRY.cfg["same_cmd_minutes"]),
@@ -653,6 +654,18 @@ def handle_register(conn: ClientConn, msg: dict) -> None:
         secrets_names = []
     secrets_names = [s for s in map(str, secrets_names[:12])
                      if NAME_RE.fullmatch(s)]
+    # display-only explanations, e.g. "sudo password" — accepted only for
+    # declared names; stripped of control chars, length-capped
+    hints_in = msg.get("secret_hints") or {}
+    if not isinstance(hints_in, dict):
+        hints_in = {}
+    secret_hints: dict[str, str] = {}
+    for k, v in list(hints_in.items())[:12]:
+        k = str(k)
+        if k in secrets_names and NAME_RE.fullmatch(k):
+            h = re.sub(r"[\x00-\x1f\x7f]+", " ", str(v)).strip()[:200]
+            if h:
+                secret_hints[k] = h
     pubkey = str(msg.get("pubkey") or "")
     try:
         raw = b64url_decode(pubkey)
@@ -669,6 +682,7 @@ def handle_register(conn: ClientConn, msg: dict) -> None:
         "reason": str(msg.get("reason") or "")[:2000],
         "client": str(msg.get("client") or "")[:120],
         "secrets": secrets_names,
+        "secret_hints": secret_hints,
     }
     e = REGISTRY.create(rid, token, meta, pubkey, ttl)
     e.conn = conn
@@ -832,6 +846,7 @@ margin: 0 0 12px; color: #ff9a9a; font-weight: 600; }
 .errbox button { background: none; border: none; color: inherit;
 font-size: 1.25em; line-height: 1; padding: 0 4px; cursor: pointer; }
 #secrethint { font-size: .85rem; color: #ffb86c; margin-top: 10px; }
+.shint { display: block; font-size: .78rem; color: #ffb86c; margin-top: 4px; }
 #resbox { margin-top: 14px; border: 1px solid #3a405a; border-radius: 8px;
 padding: 8px 12px; }
 #resbox summary { cursor: pointer; font-weight: 600; }
@@ -923,7 +938,11 @@ async function load() {
       l.textContent = 'Geheimnis $' + n;
       const i = document.createElement('input');
       i.type = 'password'; i.autocomplete = 'new-password';
-      i.dataset.name = n; l.appendChild(i); $('secrets').appendChild(l);
+      i.dataset.name = n; l.appendChild(i);
+      const h = (meta.secret_hints || {})[n];
+      if (h) { const s = document.createElement('span');
+        s.className = 'shint'; s.textContent = h; l.appendChild(s); }
+      $('secrets').appendChild(l);
     }
   }
   const sel = $('scope');

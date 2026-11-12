@@ -42,10 +42,12 @@ single-factor weakness this replaces).
 ## Features
 
 - **Named secrets as variables** — `sudo_run(secret_vars=["GIT_TOKEN"])`
-  (or `$GIT_TOKEN` inside the command, auto-detected) shows a field on the
-  approval page; the value is encrypted in the browser (WebCrypto),
-  injected into the command's environment at exec time only, scrubbed from
-  stdout/stderr, and never visible to the agent or the relay.
+  declares an input field on the approval page; add an explanation for the
+  approver with `"GIT_TOKEN: what value to enter here"`. Only *declared*
+  variables appear — `$VAR` mentions in the command are not auto-detected.
+  The value is encrypted in the browser (WebCrypto), injected into the
+  command's environment at exec time only, scrubbed from stdout/stderr,
+  and never visible to the agent or the relay.
 - **Scope dropdown** — "Nur dieses eine Mal" (default) or "Diesen Befehl
   nochmal für N Minuten" (grant stays in root RAM, listed by `sudo_status`,
   revocable with `revoke`). There is deliberately **no** "allow all".
