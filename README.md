@@ -49,20 +49,23 @@ time-limited **Thumbs-Up-Mode** from the approval page for a chosen window.
   The value is encrypted in the browser (WebCrypto), injected into the
   command's environment at exec time only, scrubbed from stdout/stderr,
   and never visible to the agent or the relay.
-- **Scope dropdown + Zeitfenster** — "Nur dieses eine Mal" is the default;
-  every other scope reveals a window dropdown (**10 Minuten / 30 Minuten /
-  1 Stunde**, configurable via `scope_minutes`). Each scope still approves
+- **Scope dropdown ("Freigabe-Scope") + Zeitfenster** — "Nur dieses eine
+  Mal" is the default; every mode is "Einmalig + temporär …" and reveals a
+  window dropdown (**10 Minuten / 30 Minuten / 1 Stunde**, configurable
+  via `scope_minutes`). Each scope still approves
   the current request and additionally arms a time-limited mode:
-  - **Diesen Befehl nochmal automatisch** — the exact same command re-runs
+  - **"… diesen Befehl automatisch"** — the exact same command re-runs
     without a new link (grant lives in root RAM only, listed by
     `sudo_status`, revocable with `revoke`).
-  - **Alle sudo-Anfragen automatisch genehmigen** — every sudo request runs
+  - **"… alle sudo-Anfragen automatisch"** — every sudo request runs
     unattended for the window. Still enforced: the denylist, an internal
     password re-check, and requests that declare secret vars (those always
     ask on the page, since only the approver knows the values).
-  - **Thumbs-Up-Mode aktivieren** — for the window a 👍/yes in Matrix
+  - **"… Thumbs-Up-Mode aktivieren"** — for the window a 👍/yes in Matrix
     approves again *without password* (deliberately re-enables the single
-    factor — only arm it while you are watching the room).
+    factor — only arm it while you are watching the room). Requests with
+    declared secret vars are excluded: 👍 on them only hints at the link,
+    where the values (and the password) are entered.
   All windows are announced loudly in Matrix when enabled, expire on their
   own, show up in `sudo_status`/`revoke list` as `auto-all`/`thumbsup` and
   are revoked by `revoke auto` (or `revoke all`). Denylist substrings are

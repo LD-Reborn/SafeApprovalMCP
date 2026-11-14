@@ -56,7 +56,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.2"
+VERSION = "3.3"
 
 # --- WS opcode constants (RFC 6455 subset: text frames, ping/pong, close) ---
 OP_TEXT, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x8, 0x9, 0xA
@@ -833,7 +833,7 @@ PAGE = """<!doctype html>
         <input id="pw" type="password" autocomplete="new-password" required>
       </label>
       <div id="secrets"></div>
-      <label>Freiscope
+      <label>Freigabe-Scope
         <select id="scope"></select>
       </label>
       <label id="winrow" hidden>Zeitfenster
@@ -929,9 +929,9 @@ const B64 = {
 let token = null, meta = null, pollTimer = null, tickTimer = null;
 
 const KIND_LABELS = {
-  same: 'Diesen Befehl nochmal automatisch',
-  all: 'Alle sudo-Anfragen automatisch genehmigen',
-  thumbsup: 'Thumbs-Up-Mode: \\uD83D\\uDC4D in Matrix gen\\u00fcgt',
+  same: 'Einmalig + tempor\\u00e4r diesen Befehl automatisch',
+  all: 'Einmalig + tempor\\u00e4r alle sudo-Anfragen automatisch',
+  thumbsup: 'Einmalig + tempor\\u00e4r Thumbs-Up-Mode aktivieren',
 };
 const WIN_LABELS = { 60: '1 Stunde' };
 const SCOPE_WARN = {

@@ -49,8 +49,10 @@ How it works (URL approval, the default)
    dropdown, 10/30/60 min) chosen on the page: "same command" (exact
    command re-runs), "all" (every sudo request auto-approved; denylist
    and secret-var requests still ask) or "thumbs-up mode" (👍/yes in
-   Matrix approves again, no password). All windows are announced in
-   Matrix, expire on their own, and are revocable via `revoke auto`.
+   Matrix approves again, no password — but never for requests with
+   declared secret vars; those keep requiring the link). All windows are
+   announced in Matrix, expire on their own, and are revocable via
+   `revoke auto`.
 
 Legacy (pure-Matrix 👍/👎) mode still runs when approve_url is empty; set
 fallback_matrix_approve to use it when the relay is unreachable.
@@ -886,7 +888,9 @@ class Daemon:
     def announce_url(self, p: PendingRequest, url: str,
                      ttl: int) -> tuple[str, str]:
         esc = html.escape
-        if self.thumbsup_active():
+        # 👍 approves only while a thumbs-up window is live AND the request
+        # needs no secrets (secret values can only come from the page).
+        if self.thumbsup_active() and not p.secret_names:
             deny_txt = ("👎 on this message = deny · 👍 APPROVES "
                         "right now (thumbs-up mode active)")
             deny_html = ("👎 on this message = deny · <b>👍 approves right "
@@ -960,9 +964,11 @@ class Daemon:
               "url": url})
 
         def hint() -> None:
+            extra = (" — the secret values (" + ", ".join(p.secret_names) +
+                     ") can only be entered there" if p.secret_names else "")
             self.wh.send_notice(
                 f"🔐 {p.id}: approval only works via the link above "
-                f"(including your password) — 👍 no longer approves.")
+                f"(including your password){extra} — 👍 no longer approves.")
 
         def remind_url(pend: PendingRequest) -> str | None:
             try:
@@ -1063,14 +1069,17 @@ class Daemon:
                         approver=f"{cfg['approve_user']} via approve link "
                                  f"(password verified)",
                         password=password, scope=scope_str, source="url")
-            # Matrix watch in short slices: deny-only, except while a
-            # time-limited thumbs-up window (enabled on the page) is live —
-            # then 👍/yes approves again, without password.
+            # Matrix watch in short slices: deny-only while a thumbs-up
+            # window is NOT live — and secret-var requests always stay
+            # deny-only, their values can only come from the link page
+            # (a 👍 would run them with empty env, silently).
             try:
                 decision, actor = self.wait_matrix(
                     p, room_id, since_ts_ms,
                     min(deadline, time.monotonic() + 1.0), remind_at, emit,
-                    watch_ids, deny_only=not self.thumbsup_active(),
+                    watch_ids,
+                    deny_only=not (self.thumbsup_active()
+                                   and not p.secret_names),
                     approve_hint=hint, remind=remind_url)
             except ClientGone:
                 p.cancel.set()
