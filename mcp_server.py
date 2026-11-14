@@ -27,7 +27,7 @@ CLI (user side):
   mcp_server.py status            Daemon status + recent history.
   mcp_server.py history [-n N]    Recent completed requests.
   mcp_server.py cancel  [id|last] Cancel a pending request.
-  mcp_server.py revoke  [list|all|<id>]  Manage "same command" grants.
+  mcp_server.py revoke  [list|all|auto|<id>]  Grants + time windows.
 
 How it works (URL approval, the default)
 ----------------------------------------
@@ -45,7 +45,12 @@ How it works (URL approval, the default)
    stored, never logged, scrubbed from command output) and executes.
 5. 👍/yes in Matrix are IGNORED for approval (the old channel's single-
    factor weakness); 👎/no on the message stays a deny-only emergency
-   brake. Scope options: "once" or "same command for N minutes".
+   brake. Scope options: "once", or a time-limited window ("Zeitfenster"
+   dropdown, 10/30/60 min) chosen on the page: "same command" (exact
+   command re-runs), "all" (every sudo request auto-approved; denylist
+   and secret-var requests still ask) or "thumbs-up mode" (👍/yes in
+   Matrix approves again, no password). All windows are announced in
+   Matrix, expire on their own, and are revocable via `revoke auto`.
 
 Legacy (pure-Matrix 👍/👎) mode still runs when approve_url is empty; set
 fallback_matrix_approve to use it when the relay is unreachable.
@@ -115,6 +120,11 @@ DAEMON_DEFAULTS: dict = {
     "approve_remind_s": 180,        # Matrix mention ping (0 = off)
     "fallback_matrix_approve": False,  # allow legacy 👍 if relay is down
     "report_results": True,            # E2EE exit code + output to the page
+    # scope kinds accepted from the approval page; anything else (or an
+    # unknown kind) is downgraded to "once". "all" = auto-approve every
+    # sudo request for the window, "thumbsup" = 👍/yes in Matrix approves
+    # for the window — remove them here to forbid these modes entirely.
+    "allow_scopes": ["same", "all", "thumbsup"],
     "denylist": [
         "mkfs",
         "dd if=",
@@ -275,6 +285,37 @@ def cmdline_of(argv: list[str]) -> str:
     return " ".join(argv)
 
 
+SCOPE_KINDS = ("same", "all", "thumbsup")
+
+
+def allowed_scopes(cfg: dict) -> tuple[str, ...]:
+    """Scope kinds this daemon accepts (config allow_scopes)."""
+    allow = cfg.get("allow_scopes")
+    if allow is None:
+        return SCOPE_KINDS
+    return tuple(k for k in SCOPE_KINDS if k in allow)
+
+
+def parse_scope(raw, allow: tuple[str, ...]) -> tuple[str, int]:
+    """Parse a page scope ("once" | "kind:minutes") -> (kind, minutes).
+
+    Unknown or disallowed kinds collapse to ("once", 0); minutes are
+    clamped to 1..60 (garbage -> 1). The relay validates the window list;
+    this is the authoritative second check on the decrypted blob.
+    """
+    s = str(raw or "once")[:24]
+    kind, _, mins = s.partition(":")
+    if kind not in SCOPE_KINDS:
+        return "once", 0
+    if kind not in allow:
+        return "once", 0
+    try:
+        minutes = min(max(1, int(mins)), 60)
+    except ValueError:
+        minutes = 1
+    return kind, minutes
+
+
 def parse_reply(raw: str) -> tuple[str | None, bool]:
     """Parse a human reply into (decision, had_extra_words).
 
@@ -431,6 +472,12 @@ class Daemon:
                 log(f"approve channel unavailable: {exc}")
         # "same command for N minutes" grants (memory-only, root daemon)
         self.grants: dict[str, dict] = {}
+        # time-limited modes from the approval page (memory-only):
+        # auto_all: {"password": str, "expires": float} — every sudo request
+        #           runs unattended (denylist + secret requests still ask)
+        # thumbsup: {"expires": float} — 👍/yes in Matrix approves again
+        self.auto_all: dict | None = None
+        self.thumbsup: dict | None = None
 
     # -- history ----------------------------------------------------------
 
@@ -593,6 +640,17 @@ class Daemon:
                               "the denylist in /etc/interactivesudo/config.json.",
                 })
 
+        # time-limited "approve everything" window (enabled on the approval
+        # page): run without a new approval round; the denylist check above
+        # always applies, secret-var requests still ask on the page.
+        if self.auto_all_hit(p):
+            log(f"{p.id}: auto-approve window active — running without "
+                f"asking")
+            return self.execute(p, result, {},
+                                approver="auto-approve window "
+                                         "(password verified)",
+                                scope="auto-all", source="auto-all")
+
         # v3: URL approval via the relay is the default path.
         if self.channel is not None:
             return self.run_flow_url(p, emit, result, cmd)
@@ -699,13 +757,33 @@ class Daemon:
             for k in [k for k, g in self.grants.items()
                       if g["expires"] < now]:
                 self.grants.pop(k, None)
+            if self.auto_all and self.auto_all["expires"] < now:
+                self.auto_all = None
+                log("auto-approve window expired")
+            if self.thumbsup and self.thumbsup["expires"] < now:
+                self.thumbsup = None
+                log("thumbs-up mode window expired")
 
     def grant_list(self) -> list[dict]:
         self.sweep_grants()
+        now = time.time()
         with self.lock:
-            return [{"id": k[:8], "command": g["label"],
-                     "expires_in_s": max(0, int(g["expires"] - time.time()))}
-                    for k, g in self.grants.items()]
+            out = []
+            if self.auto_all:
+                out.append({"id": "auto-all",
+                            "command": "⚡ ALL sudo requests (auto-approve "
+                                       "window)",
+                            "expires_in_s": max(
+                                0, int(self.auto_all["expires"] - now))})
+            if self.thumbsup:
+                out.append({"id": "thumbsup",
+                            "command": "👍 Matrix thumbs-up mode (no password)",
+                            "expires_in_s": max(
+                                0, int(self.thumbsup["expires"] - now))})
+            out.extend({"id": k[:8], "command": g["label"],
+                        "expires_in_s": max(0, int(g["expires"] - now))}
+                       for k, g in self.grants.items())
+            return out
 
     def grant_revoke(self, arg: str) -> dict:
         self.sweep_grants()
@@ -714,14 +792,75 @@ class Daemon:
             if arg == "all":
                 n = len(self.grants)
                 self.grants.clear()
-                return {"ok": True, "revoked": n}
-            hits = [k for k in self.grants if k.startswith(arg)]
-            if len(hits) != 1:
-                return {"ok": False,
-                        "detail": f"grant {arg!r} not unique/unknown "
-                                  f"({len(hits)} hits)"}
-            self.grants.pop(hits[0], None)
-            return {"ok": True, "revoked": 1, "grant": hits[0][:8]}
+            else:
+                n = 0
+            if arg in ("all", "auto", "auto-all") and self.auto_all:
+                self.auto_all = None
+                n += 1
+            if arg in ("all", "auto", "thumbsup") and self.thumbsup:
+                self.thumbsup = None
+                n += 1
+            if arg not in ("all", "auto", "auto-all", "thumbsup"):
+                hits = [k for k in self.grants if k.startswith(arg)]
+                if len(hits) != 1:
+                    return {"ok": False,
+                            "detail": f"grant {arg!r} not unique/unknown "
+                                      f"({len(hits)} hits)"}
+                self.grants.pop(hits[0], None)
+                n += 1
+            return {"ok": True, "revoked": n}
+
+    # -- time-limited scopes (all / thumbsup) --------------------------------
+
+    def start_auto_all(self, p: PendingRequest, minutes: int,
+                       password: str) -> None:
+        with self.lock:
+            self.auto_all = {"password": password,
+                             "expires": time.time() + minutes * 60}
+        log(f"{p.id}: auto-approve ALL enabled for {minutes} min")
+        self.wh.send_notice(
+            f"⚡ sudo {p.id}: auto-approve ALL sudo requests enabled for "
+            f"{minutes} min (denylist + secret requests still ask). "
+            f"Revoke: python3 mcp_server.py revoke auto")
+
+    def start_thumbsup(self, p: PendingRequest, minutes: int) -> None:
+        with self.lock:
+            self.thumbsup = {"expires": time.time() + minutes * 60}
+        log(f"{p.id}: thumbs-up mode enabled for {minutes} min")
+        self.wh.send_notice(
+            f"👍 sudo {p.id}: thumbs-up mode enabled for {minutes} min — "
+            f"👍/yes in Matrix now approves sudo requests WITHOUT password. "
+            f"Revoke: python3 mcp_server.py revoke auto")
+
+    def thumbsup_active(self) -> bool:
+        with self.lock:
+            return bool(self.thumbsup
+                        and self.thumbsup["expires"] >= time.time())
+
+    def auto_all_hit(self, p: PendingRequest) -> bool:
+        """True if a live auto-approve window covers this request.
+
+        Requests that declare secret vars always ask — the stored password
+        can never stand in for values only the approver knows. A changed
+        login password drops the window (same defence as command grants).
+        """
+        if p.secret_names:
+            return False
+        with self.lock:
+            win = self.auto_all
+        if not win or win["expires"] < time.time():
+            return False
+        if not verify_login_password(self.cfg["approve_user"],
+                                     win["password"]):
+            log("auto-approve window: password no longer valid — dropping")
+            self.wh.send_notice(
+                "⚠ auto-approve window dropped: login password no longer "
+                "valid")
+            with self.lock:
+                if self.auto_all is win:
+                    self.auto_all = None
+            return False
+        return True
 
     def store_grant(self, gkey: str, password: str, secrets_d: dict,
                     minutes: int, label: str) -> None:
@@ -747,20 +886,27 @@ class Daemon:
     def announce_url(self, p: PendingRequest, url: str,
                      ttl: int) -> tuple[str, str]:
         esc = html.escape
+        if self.thumbsup_active():
+            deny_txt = ("👎 on this message = deny · 👍 APPROVES "
+                        "right now (thumbs-up mode active)")
+            deny_html = ("👎 on this message = deny · <b>👍 approves right "
+                         "now</b> (thumbs-up mode active).")
+        else:
+            deny_txt = "👎 on this message = deny · 👍 is ignored here"
+            deny_html = "👎 on this message = deny · 👍 is ignored here."
         plain = (
             f"🔐 sudo request {p.id} — approval required\n"
             f"{url}\n"
             "The command + reason will only be shown on the approval page; "
             "after that, your password (E2EE, not stored).\n"
-            f"Expiry: {int(ttl / 60)} min · 👎 on this message = deny · "
-            "👍 is ignored here"
+            f"Expiry: {int(ttl / 60)} min · {deny_txt}"
         )
         body = (
             f"🔐 <b>sudo request</b> <code>{esc(p.id)}</code><br>"
             f'<a href="{esc(url)}"><b>Approve in browser</b></a><br>'
             f"<i>command + reason only on the page · password required "
             f"(E2EE) · expires in {int(ttl / 60)} min</i><br>"
-            "👎 on this message = deny · 👍 is ignored here."
+            f"{deny_html}"
         )
         return plain, body
 
@@ -900,32 +1046,45 @@ class Daemon:
                         return finish("denied",
                                       {"detail": verdict[1],
                                        "approver": "approval page"})
-                    password, secrets_d, scope = verdict
-                    if scope.startswith("same:"):
-                        try:
-                            minutes = min(max(1, int(scope.split(":", 1)[1])),
-                                          60)
-                        except ValueError:
-                            minutes = 1
+                    password, secrets_d, kind, minutes = verdict
+                    scope_str = "once" if kind == "once" \
+                        else f"{kind}:{minutes}"
+                    if kind == "same":
                         self.store_grant(gkey, password, secrets_d, minutes,
                                          cmd)
+                    elif kind == "all":
+                        self.start_auto_all(p, minutes, password)
+                    elif kind == "thumbsup":
+                        self.start_thumbsup(p, minutes)
                     if not p.result_ek:
                         ch.report(p.id, "done")  # legacy page, no results
                     return self.execute(
                         p, result, secrets_d,
                         approver=f"{cfg['approve_user']} via approve link "
                                  f"(password verified)",
-                        password=password, scope=scope, source="url")
-            # deny-only Matrix watch, in short slices
+                        password=password, scope=scope_str, source="url")
+            # Matrix watch in short slices: deny-only, except while a
+            # time-limited thumbs-up window (enabled on the page) is live —
+            # then 👍/yes approves again, without password.
             try:
                 decision, actor = self.wait_matrix(
                     p, room_id, since_ts_ms,
                     min(deadline, time.monotonic() + 1.0), remind_at, emit,
-                    watch_ids, deny_only=True, approve_hint=hint,
-                    remind=remind_url)
+                    watch_ids, deny_only=not self.thumbsup_active(),
+                    approve_hint=hint, remind=remind_url)
             except ClientGone:
                 p.cancel.set()
                 continue
+            if decision == "approve":
+                log(f"{p.id}: approved via Matrix by {actor} "
+                    f"(thumbs-up mode)")
+                self.wh.send_notice(f"👍 sudo {p.id} approved via Matrix "
+                                    f"by {actor} (thumbs-up mode)")
+                return self.execute(p, result, {},
+                                    approver=f"{actor} via Matrix 👍 "
+                                             f"(thumbs-up mode)",
+                                    scope="thumbsup",
+                                    source="matrix-thumbsup")
             if decision == "deny":
                 ch.revoke(p.id)
                 self.wh.send_notice(f"🚫 sudo {p.id} denied via Matrix "
@@ -944,8 +1103,9 @@ class Daemon:
     def _consume_approval(self, p, key, ev, ch):
         """Decrypt + check one approval payload.
 
-        Returns (password, secrets, scope) on success, None to let the page
-        retry, or ("denied", reason) for unrecoverable problems.
+        Returns (password, secrets, kind, minutes) on success — kind is
+        "once"|"same"|"all"|"thumbsup" — None to let the page retry, or
+        ("denied", reason) for unrecoverable problems.
         """
         cfg = self.cfg
         import approve_client
@@ -980,10 +1140,15 @@ class Daemon:
             ch.report(p.id, "auth_failed")
             return None
         scope = str(blob.get("scope") or "once")
-        if not scope.startswith(("once", "same:")):
-            scope = "once"
+        kind, minutes = parse_scope(scope, allowed_scopes(cfg))
+        if kind == "once" and scope != "once":
+            log(f"{p.id}: scope {scope!r} not allowed by allow_scopes or "
+                f"malformed — running once")
+            self.wh.send_notice(f"🔐 sudo {p.id}: scope {scope!r} not "
+                                f"permitted by daemon config — approved "
+                                f"once only")
         p.result_ek = str(blob.get("result_ek") or "")[:4096]
-        return password, secrets_d, scope
+        return password, secrets_d, kind, minutes
 
     # -- legacy Matrix approval (fallback; approval only via 👍 from Matrix) --
 
@@ -1291,8 +1456,11 @@ def serve() -> None:
             "root. The user receives a one-time HTTPS approval link in "
             "Matrix: they read the command there and approve with their "
             "password (end-to-end encrypted). 👎/no on the Matrix message "
-            "denies; 👍 no longer approves. Never put secrets in command or "
-            "reason — if a command needs one, declare it in secret_vars "
+            "denies; 👍 no longer approves — unless the user activated a "
+            "time-limited thumbs-up or auto-approve window from the "
+            "approval page (visible in sudo_status grants). Never put "
+            "secrets in command or reason — if a command needs one, "
+            "declare it in secret_vars "
             "(\"NAME\" or \"NAME: what the user should provide\"); only "
             "declared variables appear on the approval page, where the user "
             "types the value and it is injected as an env var at exec time "
@@ -1309,7 +1477,9 @@ def serve() -> None:
 
         The user gets a single-use approval link (plus a Matrix notice):
         they review command + reason there and approve with their password.
-        👎/no on the Matrix message denies. Requests expire unused.
+        👎/no on the Matrix message denies. Requests expire unused. If the
+        user has an active time-limited auto-approve or thumbs-up window
+        (listed by sudo_status), the command may run without a new link.
         Returns ok, exit_code, stdout, stderr (secrets scrubbed from output).
 
         Args:
@@ -1328,7 +1498,8 @@ def serve() -> None:
 
     @mcp.tool()
     def sudo_status() -> dict:
-        """Daemon health, relay connection, grants, pending, recent history."""
+        """Daemon health, relay connection, grants (incl. active auto-approve/
+        thumbs-up windows), pending, recent history."""
         return tool_sudo_status()
 
     mcp.run(transport="stdio")
@@ -1429,7 +1600,8 @@ def main() -> int:
     p_can = sub.add_parser("cancel", help="cancel a pending request")
     p_can.add_argument("id", nargs="?", default="last")
     p_rev = sub.add_parser("revoke",
-                           help="list/revoke 'same command' grants")
+                           help="list/revoke grants + auto-approve/"
+                                "thumbs-up windows")
     p_rev.add_argument("what", nargs="?", default="list")
     args = parser.parse_args()
     args.cmd = args.cmd or "serve"

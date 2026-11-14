@@ -19,12 +19,21 @@ Security properties (v3 design, agreed 2026-11-04):
 - TLS is terminated by nginx; this listens on 127.0.0.1 only.
 - Stdlib only. State is in-memory only (restart drops pending requests).
 
+Scope grammar (page → relay → daemon): "once" (default) or
+"<kind>:<minutes>" with kind in same|all|thumbsup. The page shows the kinds
+enabled by config plus a window dropdown ("Zeitfenster") whenever a kind
+other than "once" is selected. The relay validates against the configured
+windows/kinds and falls back to "once"; the daemon re-checks against its own
+allow list (authoritative — the relay cannot read the E2EE blob anyway).
+
 CLI:  approve_server.py [--config /etc/approved/config.json]
 Config JSON:
 {
   "bind": "127.0.0.1", "port": 8095, "psk": "<registration key>",
   "ttl_s": 300, "same_cmd_minutes": 10, "max_attempts": 3,
-  "page_title": "approve.example.com"
+  "page_title": "approve.example.com",
+  "scope_minutes": [10, 30, 60],
+  "allow_scope_all": true, "allow_scope_thumbsup": true
 }
 """
 
@@ -47,7 +56,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.1"
+VERSION = "3.2"
 
 # --- WS opcode constants (RFC 6455 subset: text frames, ping/pong, close) ---
 OP_TEXT, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x8, 0x9, 0xA
@@ -59,6 +68,8 @@ DEFAULTS = {
     "port": 8095,
     "psk": "",
     "ttl_s": 300,
+    # >0 enables the "Diesen Befehl nochmal" scope kind (window length comes
+    # from scope_minutes now, so this is just the on/off switch)
     "same_cmd_minutes": 10,
     "max_attempts": 3,
     "page_title": "sudo approval",
@@ -67,7 +78,45 @@ DEFAULTS = {
     "dead_after_s": 95,
     "result_ttl_s": 900,
     "exec_hold_s": 900,
+    # --- time-limited scopes ("Zeitfenster" dropdown on the page) ---
+    "scope_minutes": [10, 30, 60],
+    "allow_scope_all": True,       # "Alle sudo-Anfragen automatisch"
+    "allow_scope_thumbsup": True,  # "Thumbs-Up-Mode" (👍 in Matrix approves)
 }
+
+
+def scope_kinds(cfg: dict) -> list[str]:
+    """Enabled non-"once" scope kinds, in page display order."""
+    kinds = []
+    if int(cfg.get("same_cmd_minutes") or 0) > 0:
+        kinds.append("same")
+    if cfg.get("allow_scope_all", True):
+        kinds.append("all")
+    if cfg.get("allow_scope_thumbsup", True):
+        kinds.append("thumbsup")
+    return kinds
+
+
+def scope_windows(cfg: dict) -> list[int]:
+    """Allowed grant windows in minutes (page dropdown + validation)."""
+    raw = cfg.get("scope_minutes") or [10, 30, 60]
+    try:
+        out = sorted({int(m) for m in raw})
+    except (TypeError, ValueError):
+        return [10, 30, 60]
+    return [m for m in out if 1 <= m <= 180] or [10, 30, 60]
+
+
+def sanitize_scope(raw, cfg: dict) -> str:
+    """Clamp a page-supplied scope to once | <kind>:<window> | once."""
+    s = str(raw or "once")[:24]
+    if s == "once":
+        return "once"
+    kind, _, mins = s.partition(":")
+    if (kind in scope_kinds(cfg) and mins.isdigit()
+            and int(mins) in scope_windows(cfg)):
+        return f"{kind}:{int(mins)}"
+    return "once"
 
 
 def sha256_b64(s: str) -> str:
@@ -445,7 +494,8 @@ class Handler(BaseHTTPRequestHandler):
             "secret_hints": e.meta.get("secret_hints", {}),
             "pubkey": e.pubkey,
             "expires_in": max(0, int(e.expires - time.time())),
-            "same_cmd_minutes": int(REGISTRY.cfg["same_cmd_minutes"]),
+            "scope_kinds": scope_kinds(REGISTRY.cfg),
+            "scope_windows": scope_windows(REGISTRY.cfg),
             "title": REGISTRY.cfg["page_title"],
         })
 
@@ -515,10 +565,7 @@ class Handler(BaseHTTPRequestHandler):
             log(f"attempts-exceeded tok={short(e.token_hash)} rid={e.rid}")
             self.send_json(409, {"error": "too_many_attempts"})
             return
-        scope = msg.get("scope") or "once"
-        if scope != "once" and not re.fullmatch(
-                rf"same:{int(REGISTRY.cfg['same_cmd_minutes'])}", str(scope)):
-            scope = "once"
+        scope = sanitize_scope(msg.get("scope"), REGISTRY.cfg)
         blob = msg.get("payload") or {}
         ek, iv, ct = blob.get("ek"), blob.get("iv"), blob.get("ct")
         if not (isinstance(ek, str) and isinstance(iv, str)
@@ -591,8 +638,7 @@ def serve_client_ws(handler: Handler) -> None:
         conn.send({"op": "hello_err", "error": "psk mismatch"})
         conn.abort()
         return
-    conn.send({"op": "hello_ok", "ttl_s": int(REGISTRY.cfg["ttl_s"]),
-               "same_cmd_minutes": int(REGISTRY.cfg["same_cmd_minutes"])})
+    conn.send({"op": "hello_ok", "ttl_s": int(REGISTRY.cfg["ttl_s"])})
     log(f"ws client-hello from {conn.peer} ({hello.get('client', '?')})")
     with CONN_LOCK:
         CONNECTIONS[cid] = conn
@@ -790,6 +836,10 @@ PAGE = """<!doctype html>
       <label>Freiscope
         <select id="scope"></select>
       </label>
+      <label id="winrow" hidden>Zeitfenster
+        <select id="minutes"></select>
+      </label>
+      <p id="scopewarn" class="warn" hidden></p>
       <div class="row">
         <button id="go" type="submit">&#128273; Freigeben</button>
         <button id="no" type="button" class="danger">Ablehnen</button>
@@ -827,6 +877,7 @@ label { display: block; margin: 14px 0 0; font-size: .9rem; color: #c6cbdb; }
 input, select { width: 100%; margin-top: 4px; padding: 10px;
       border-radius: 8px; border: 1px solid #3a405a; background: #10121a;
       color: inherit; font: inherit; }
+#winrow[hidden] { display: none; }  /* label{display:block} would win */
 .row { display: flex; gap: 10px; margin-top: 20px; }
 button { flex: 1; padding: 12px; border-radius: 10px; border: 0;
       font: inherit; font-weight: 600; cursor: pointer;
@@ -847,6 +898,10 @@ margin: 0 0 12px; color: #ff9a9a; font-weight: 600; }
 font-size: 1.25em; line-height: 1; padding: 0 4px; cursor: pointer; }
 #secrethint { font-size: .85rem; color: #ffb86c; margin-top: 10px; }
 .shint { display: block; font-size: .78rem; color: #ffb86c; margin-top: 4px; }
+.warn { font-size: .82rem; color: #ffb86c; background: rgba(255,184,108,.12);
+border: 1px solid rgba(255,184,108,.5); border-radius: 8px;
+padding: 8px 10px; margin: 12px 0 0; }
+.warn[hidden] { display: none; }
 #resbox { margin-top: 14px; border: 1px solid #3a405a; border-radius: 8px;
 padding: 8px 12px; }
 #resbox summary { cursor: pointer; font-weight: 600; }
@@ -872,6 +927,38 @@ const B64 = {
   },
 };
 let token = null, meta = null, pollTimer = null, tickTimer = null;
+
+const KIND_LABELS = {
+  same: 'Diesen Befehl nochmal automatisch',
+  all: 'Alle sudo-Anfragen automatisch genehmigen',
+  thumbsup: 'Thumbs-Up-Mode: \\uD83D\\uDC4D in Matrix gen\\u00fcgt',
+};
+const WIN_LABELS = { 60: '1 Stunde' };
+const SCOPE_WARN = {
+  same: 'Im Zeitfenster f\\u00fchrt der Daemon genau diesen Befehl ohne neue ' +
+    'Nachfrage aus (Passwort intern gepr\\u00fcft, Denylist bleibt aktiv).',
+  all: '\\u26a0 Im Zeitfenster werden ALLE sudo-Befehle ohne Nachfrage ' +
+    'ausgef\\u00fchrt \\u2014 au\\u00dfer Denylist-Treffern und Befehlen ' +
+    'mit Geheimnis-Variablen.',
+  thumbsup: '\\u26a0 Im Zeitfenster gen\\u00fcgt ein \\uD83D\\uDC4D/yes in ' +
+    'Matrix \\u2014 ohne Passwort! Ein kompromittiertes Matrix-Konto ' +
+    'k\\u00f6nnte Befehle dann freischalten.',
+};
+
+function syncScope() {
+  const kind = $('scope').value;
+  const multi = kind !== 'once';
+  $('winrow').hidden = !multi;
+  const w = $('scopewarn');
+  if (multi && SCOPE_WARN[kind]) {
+    w.textContent = SCOPE_WARN[kind]; w.hidden = false;
+  } else w.hidden = true;
+}
+
+function scopeValue() {
+  const kind = $('scope').value;
+  return kind === 'once' ? 'once' : kind + ':' + $('minutes').value;
+}
 
 function setStatus(msg, cls) { const el = $('status');
   el.textContent = msg || ''; el.className = cls || '';
@@ -946,16 +1033,20 @@ async function load() {
     }
   }
   const sel = $('scope');
-  const o1 = document.createElement('option');
-  o1.value = 'once'; o1.textContent = 'Nur dieses eine Mal';
-  sel.appendChild(o1);
-  if (meta.same_cmd_minutes > 0) {
-    const o2 = document.createElement('option');
-    o2.value = 'same:' + meta.same_cmd_minutes;
-    o2.textContent = 'Diesen Befehl nochmal f\\u00fcr ' +
-      meta.same_cmd_minutes + ' Minuten';
-    sel.appendChild(o2);
+  const opt = (v, t) => { const o = document.createElement('option');
+    o.value = v; o.textContent = t; return o; };
+  sel.appendChild(opt('once', 'Nur dieses eine Mal'));
+  for (const k of (meta.scope_kinds || [])) {
+    sel.appendChild(opt(k, KIND_LABELS[k] || k));
   }
+  const wins = (meta.scope_windows || [10, 30, 60]).map(Number);
+  const msel = $('minutes');
+  for (const m of wins) {
+    msel.appendChild(opt(String(m), WIN_LABELS[m] || (m + ' Minuten')));
+  }
+  msel.value = String(wins[0]);
+  sel.addEventListener('change', syncScope);
+  syncScope();
   tick(); tickTimer = setInterval(tick, 1000);
   $('form').addEventListener('submit', approve);
   $('no').addEventListener('click', denyPage);
@@ -985,12 +1076,13 @@ async function approve(ev) {
         JSON.stringify(await crypto.subtle.exportKey('jwk', rk.privateKey)));
     } catch (e) { /* result channel optional */ }
     const pw = $('pw').value;
+    const scope = scopeValue();
     const secrets = {};
     document.querySelectorAll('#secrets input').forEach(i => {
       if (i.value) secrets[i.dataset.name] = i.value;
     });
     const plain = new TextEncoder().encode(JSON.stringify(
-      { v: 1, id: meta.id, password: pw, secrets, scope: $('scope').value,
+      { v: 1, id: meta.id, password: pw, secrets, scope: scope,
         result_ek: result_ek, ts: Math.floor(Date.now() / 1000) }));
     const ct = await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv }, aesKey, plain);
@@ -1000,7 +1092,7 @@ async function approve(ev) {
     document.querySelectorAll('#secrets input').forEach(i => i.value = '');
     setStatus('Sende an deinen Rechner \\u2026');
     const r = await api('/api/v1/request/decision', { method: 'POST',
-      body: JSON.stringify({ decision: 'approve', scope: $('scope').value,
+      body: JSON.stringify({ decision: 'approve', scope: scope,
         payload: { ek: B64.bytesToB64(ek), iv: B64.bytesToB64(iv),
                    ct: B64.bytesToB64(ct) } }) });
     if (r.gone) return dead('Anfrage nicht (mehr) g\\u00fcltig.');

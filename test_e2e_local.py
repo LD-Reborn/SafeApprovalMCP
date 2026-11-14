@@ -95,6 +95,10 @@ def main() -> int:
     approve_server.REGISTRY = approve_server.Registry(
         dict(approve_server.DEFAULTS, psk=PSK, ttl_s=300,
              page_title="test"))
+    # this suite walks many requests through one "IP" quickly — the
+    # production rate limits are not what these checks exercise
+    approve_server.API_LIMIT = approve_server.RateLimiter(1e6, 10000)
+    approve_server.POST_LIMIT = approve_server.RateLimiter(1e6, 10000)
     threading.Thread(target=approve_server.reaper, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), approve_server.Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -143,6 +147,10 @@ def main() -> int:
     check("meta secret_hints", meta.get("secret_hints")
           == {"GIT_TOKEN": "Deploy-Token für git"})
     check("meta has pubkey", bool(meta.get("pubkey")))
+    check("meta scope_kinds", meta.get("scope_kinds")
+          == ["same", "all", "thumbsup"], f"(got {meta.get('scope_kinds')})")
+    check("meta scope_windows", meta.get("scope_windows") == [10, 30, 60],
+          f"(got {meta.get('scope_windows')})")
 
     payload = page_encrypt(meta["pubkey"], {
         "v": 1, "id": "s-e2e-1", "password": "hunter2 testgeheim",
@@ -169,6 +177,46 @@ def main() -> int:
     st, _ = api("/api/v1/request/decision", token, "POST",
                 {"decision": "approve", "payload": payload})
     check("token single-use", st == 404)
+
+    print("== 3b. scope windows: page -> relay -> channel passthrough ==")
+    cfg = approve_server.REGISTRY.cfg
+    check("sanitize once", approve_server.sanitize_scope("once", cfg)
+          == "once")
+    check("sanitize same:10", approve_server.sanitize_scope("same:10", cfg)
+          == "same:10")
+    check("sanitize all:30", approve_server.sanitize_scope("all:30", cfg)
+          == "all:30")
+    check("sanitize thumbsup:60",
+          approve_server.sanitize_scope("thumbsup:60", cfg)
+          == "thumbsup:60")
+    check("sanitize window not offered -> once",
+          approve_server.sanitize_scope("all:7", cfg) == "once")
+    check("sanitize unknown kind -> once",
+          approve_server.sanitize_scope("bogus:10", cfg) == "once")
+    check("sanitize disabled kind -> once",
+          approve_server.sanitize_scope(
+              "all:30", dict(cfg, allow_scope_all=False)) == "once")
+    check("sanitize disabled same -> once",
+          approve_server.sanitize_scope(
+              "same:10", dict(cfg, same_cmd_minutes=0)) == "once")
+
+    for n, (scope_val, expect) in enumerate(
+            [("all:30", "all:30"), ("thumbsup:10", "thumbsup:10"),
+             ("all:7", "once"), ("nope:30", "once")]):
+        rid = f"s-e2e-sc{n}"
+        urli, _ = ch.register(rid, "true", "scope passthrough", [], 300)
+        toki = urli.split("/r/")[1]
+        st, meti = api("/api/v1/request", toki)
+        payi = page_encrypt(meti["pubkey"], {
+            "v": 1, "id": rid, "password": "x", "secrets": {},
+            "scope": scope_val, "ts": int(time.time())})
+        st, _ = api("/api/v1/request/decision", toki, "POST",
+                    {"decision": "approve", "scope": scope_val,
+                     "payload": payi})
+        ev = ch.wait(rid, 5)
+        got = ev.get("scope") if ev else None
+        check(f"scope {scope_val} -> {expect} on channel",
+              st == 200 and got == expect, f"(got {got!r})")
 
     print("== 4. wrong password -> auth_failed retry allowed ==")
     url2, key2 = ch.register("s-e2e-2", "id", "retry test", [], 300)
@@ -280,6 +328,27 @@ def main() -> int:
                                     "GIT_USER": "login"}, f"(got {hints})")
     names2, hints2 = mcp_server.normalize_secret_names(None)
     check("no argv auto-detect", names2 == [] and hints2 == {})
+
+    print("== 8b. daemon-side scope parsing (blob is authoritative) ==")
+    a3 = ("same", "all", "thumbsup")
+    check("parse all:30", mcp_server.parse_scope("all:30", a3)
+          == ("all", 30))
+    check("parse thumbsup:60", mcp_server.parse_scope("thumbsup:60", a3)
+          == ("thumbsup", 60))
+    check("parse same:10", mcp_server.parse_scope("same:10", a3)
+          == ("same", 10))
+    check("parse clamps to 60", mcp_server.parse_scope("all:999", a3)
+          == ("all", 60))
+    check("parse garbage minutes -> 1", mcp_server.parse_scope("all:xx", a3)
+          == ("all", 1))
+    check("parse once", mcp_server.parse_scope("once", a3) == ("once", 0))
+    check("parse unknown kind -> once", mcp_server.parse_scope("bogus:5", a3)
+          == ("once", 0))
+    check("parse disallowed kind -> once",
+          mcp_server.parse_scope("all:30", ("same",)) == ("once", 0))
+    check("allowed_scopes default", mcp_server.allowed_scopes({}) == a3)
+    check("allowed_scopes from config",
+          mcp_server.allowed_scopes({"allow_scopes": ["same"]}) == ("same",))
 
     ch._stop.set()
     srv.shutdown()

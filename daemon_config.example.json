@@ -18,6 +18,7 @@
   "approve_ttl_s": 300,
   "approve_remind_s": 180,
   "fallback_matrix_approve": false,
+  "allow_scopes": ["same", "all", "thumbsup"],
   "denylist": [
     "mkfs",
     "dd if=",

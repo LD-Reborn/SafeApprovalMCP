@@ -37,7 +37,8 @@ Approval is **two-factor**: possession of the single-use URL (registered
 only while pending, 256-bit token, TTL, single-use, rate limits) **and**
 knowledge of your login password. The Matrix channel is **deny-only**: 👎/no
 on the message aborts the request; 👍/yes never approves (that was the
-single-factor weakness this replaces).
+single-factor weakness this replaces) — unless you *explicitly* enable the
+time-limited **Thumbs-Up-Mode** from the approval page for a chosen window.
 
 ## Features
 
@@ -48,9 +49,25 @@ single-factor weakness this replaces).
   The value is encrypted in the browser (WebCrypto), injected into the
   command's environment at exec time only, scrubbed from stdout/stderr,
   and never visible to the agent or the relay.
-- **Scope dropdown** — "Nur dieses eine Mal" (default) or "Diesen Befehl
-  nochmal für N Minuten" (grant stays in root RAM, listed by `sudo_status`,
-  revocable with `revoke`). There is deliberately **no** "allow all".
+- **Scope dropdown + Zeitfenster** — "Nur dieses eine Mal" is the default;
+  every other scope reveals a window dropdown (**10 Minuten / 30 Minuten /
+  1 Stunde**, configurable via `scope_minutes`). Each scope still approves
+  the current request and additionally arms a time-limited mode:
+  - **Diesen Befehl nochmal automatisch** — the exact same command re-runs
+    without a new link (grant lives in root RAM only, listed by
+    `sudo_status`, revocable with `revoke`).
+  - **Alle sudo-Anfragen automatisch genehmigen** — every sudo request runs
+    unattended for the window. Still enforced: the denylist, an internal
+    password re-check, and requests that declare secret vars (those always
+    ask on the page, since only the approver knows the values).
+  - **Thumbs-Up-Mode aktivieren** — for the window a 👍/yes in Matrix
+    approves again *without password* (deliberately re-enables the single
+    factor — only arm it while you are watching the room).
+  All windows are announced loudly in Matrix when enabled, expire on their
+  own, show up in `sudo_status`/`revoke list` as `auto-all`/`thumbsup` and
+  are revoked by `revoke auto` (or `revoke all`). Denylist substrings are
+  refused on every path, windows included; the daemon's `allow_scopes`
+  config forbids modes entirely.
 - **Denylist** substrings are refused before anyone is even asked.
 - **Legacy pure-Matrix mode** still works when `approve_url` is empty;
   `fallback_matrix_approve: true` uses it when the relay is unreachable.
@@ -70,8 +87,9 @@ CLI (user side; approval is never possible from the CLI by design):
 python3 mcp_server.py status          # daemon + relay + grants + recent
 python3 mcp_server.py history -n 10   # recent completed requests
 python3 mcp_server.py cancel last     # cancel a pending request
-python3 mcp_server.py revoke list     # active "same command" grants
-python3 mcp_server.py revoke all      # revoke them
+python3 mcp_server.py revoke list     # grants + active auto/thumbs-up windows
+python3 mcp_server.py revoke auto     # revoke the time windows only
+python3 mcp_server.py revoke all      # revoke windows + "same command" grants
 ```
 
 ## Install
@@ -82,9 +100,16 @@ deploy `approve_server.py` behind nginx with a TLS cert, e.g.
 ```ini
 # /etc/approved/config.json  (0640, psk = shared with the daemon)
 {"bind": "127.0.0.1", "port": 8095, "psk": "<32+ byte secret>",
- "ttl_s": 300, "same_cmd_minutes": 10, "max_attempts": 3,
- "page_title": "approve.example.com"}
+ "ttl_s": 300, "max_attempts": 3, "page_title": "approve.example.com",
+ "same_cmd_minutes": 10,
+ "scope_minutes": [10, 30, 60],
+ "allow_scope_all": true, "allow_scope_thumbsup": true}
 ```
+
+`same_cmd_minutes` is now just the on/off switch for the "Diesen Befehl
+nochmal" scope (0 = hide it); the window lengths come from `scope_minutes`
+(1–180 min, shown as "Zeitfenster" dropdown). `allow_scope_all` /
+`allow_scope_thumbsup` hide + reject the two powerful modes per host.
 
 nginx: `location / { proxy_pass http://127.0.0.1:8095; proxy_http_version 1.1;
 proxy_set_header Upgrade $http_upgrade; proxy_set_header Connection "upgrade";
@@ -128,6 +153,7 @@ rotate anything that ever landed in a chat.
 | `approve_ttl_s` | `300` | link lifetime / wait deadline |
 | `approve_remind_s` | `180` | Matrix mention ping (`0` = off) |
 | `fallback_matrix_approve` | `false` | legacy 👍 if relay down |
+| `allow_scopes` | `["same","all","thumbsup"]` | scope kinds the daemon accepts; anything else runs as "once" (second check inside the E2EE blob) |
 | `socket_path` / `socket_group` | `/run/interactivesudo/agent.sock` | daemon socket |
 | `state_dir` | `/var/lib/interactivesudo` | history (root-only) |
 | `wait_timeout_s` / `remind_after_s` | `600` / `300` | legacy-mode timing |
@@ -142,7 +168,10 @@ Client (`config.json` next to `mcp_server.py`): `socket_path`,
 
 - Approval = one-time URL (possession) **and** your password (knowledge),
   verified against PAM (service `sudo`) via the small `pam_check` C helper
-  inside the root daemon.
+  inside the root daemon. The time-limited modes (auto-approve-all,
+  thumbs-up) can only be armed *from* an already password-approved page,
+  are announced in Matrix, expire on their own, and the denylist plus the
+  password re-check still gate every auto-approved run.
 - Password + named secrets: per-request ephemeral RSA-2048 keypair, browser
   encrypts (WebCrypto RSA-OAEP + AES-256-GCM); the relay only ever handles
   opaque ciphertext; nothing touches disk or logs; output is scrubbed.
@@ -162,7 +191,8 @@ Client (`config.json` next to `mcp_server.py`): `socket_path`,
   else can inject approval pages.
 - No local approval channel: the bot's own messages are ignored; a
   compromised user account cannot approve or (without the password)
-  escalate. Denylist still applies to every path, including grants.
+  escalate — except during a time-limited 👍-window you armed yourself.
+  Denylist still applies to every path, including grants and windows.
 - Commands run as root with a minimal environment, `cwd=/`, timeout;
   client disconnect or 👎 cancels before execution.
 - Trust anchors: your password, the PSK, the relay host's TLS, and your
