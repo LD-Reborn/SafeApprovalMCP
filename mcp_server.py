@@ -27,7 +27,7 @@ CLI (user side):
   mcp_server.py status            Daemon status + recent history.
   mcp_server.py history [-n N]    Recent completed requests.
   mcp_server.py cancel  [id|last] Cancel a pending request.
-  mcp_server.py revoke  [list|all|auto|<id>]  Grants + time windows.
+  mcp_server.py revoke  [list|all|auto|secrets|<id>]  Grants, windows, retained secrets.
 
 How it works (URL approval, the default)
 ----------------------------------------
@@ -48,11 +48,13 @@ How it works (URL approval, the default)
    brake. Scope options: "once", or a time-limited window ("Zeitfenster"
    dropdown, 10/30/60 min) chosen on the page: "same command" (exact
    command re-runs), "all" (every sudo request auto-approved; denylist
-   and secret-var requests still ask) or "thumbs-up mode" (👍/yes in
-   Matrix approves again, no password — but never for requests with
-   declared secret vars; those keep requiring the link). All windows are
-   announced in Matrix, expire on their own, and are revocable via
-   `revoke auto`.
+   still applies, secret-var requests ride only on retained values) or
+   "thumbs-up mode" (👍/yes in Matrix approves again, no password — for
+   requests with declared secret vars only once their values were
+   retained via the page checkbox, else they keep requiring the link).
+   Retained values live in root RAM for the window (`revoke secrets`).
+   All windows are announced in Matrix, expire on their own, and are
+   revocable via `revoke auto`.
 
 Legacy (pure-Matrix 👍/👎) mode still runs when approve_url is empty; set
 fallback_matrix_approve to use it when the relay is unreachable.
@@ -478,8 +480,12 @@ class Daemon:
         # auto_all: {"password": str, "expires": float} — every sudo request
         #           runs unattended (denylist + secret requests still ask)
         # thumbsup: {"expires": float} — 👍/yes in Matrix approves again
+        # secret_store: {"values": {NAME: value}, "expires": float} —
+        #           entered secret-var values kept for the window so later
+        #           requests declaring the same names can ride the window
         self.auto_all: dict | None = None
         self.thumbsup: dict | None = None
+        self.secret_store: dict | None = None
 
     # -- history ----------------------------------------------------------
 
@@ -644,14 +650,18 @@ class Daemon:
 
         # time-limited "approve everything" window (enabled on the approval
         # page): run without a new approval round; the denylist check above
-        # always applies, secret-var requests still ask on the page.
-        if self.auto_all_hit(p):
+        # always applies, secret-var requests ride only on retained values
+        # from the page checkbox (else auto_all_hit says None → ask).
+        auto = self.auto_all_hit(p)
+        if auto is not None:
             log(f"{p.id}: auto-approve window active — running without "
                 f"asking")
-            return self.execute(p, result, {},
+            return self.execute(p, result, auto,
                                 approver="auto-approve window "
                                          "(password verified)",
-                                scope="auto-all", source="auto-all")
+                                scope="auto-all"
+                                      + ("+secrets" if auto else ""),
+                                source="auto-all")
 
         # v3: URL approval via the relay is the default path.
         if self.channel is not None:
@@ -765,6 +775,9 @@ class Daemon:
             if self.thumbsup and self.thumbsup["expires"] < now:
                 self.thumbsup = None
                 log("thumbs-up mode window expired")
+            if self.secret_store and self.secret_store["expires"] < now:
+                self.secret_store = None
+                log("retained-secrets window expired")
 
     def grant_list(self) -> list[dict]:
         self.sweep_grants()
@@ -782,6 +795,13 @@ class Daemon:
                             "command": "👍 Matrix thumbs-up mode (no password)",
                             "expires_in_s": max(
                                 0, int(self.thumbsup["expires"] - now))})
+            if self.secret_store:
+                names = " ".join("$" + n
+                                 for n in sorted(self.secret_store["values"]))
+                out.append({"id": "secret-store",
+                            "command": f"🔒 retained secrets {names}",
+                            "expires_in_s": max(
+                                0, int(self.secret_store["expires"] - now))})
             out.extend({"id": k[:8], "command": g["label"],
                         "expires_in_s": max(0, int(g["expires"] - now))}
                        for k, g in self.grants.items())
@@ -790,19 +810,23 @@ class Daemon:
     def grant_revoke(self, arg: str) -> dict:
         self.sweep_grants()
         arg = (arg or "all").strip()
+        window_args = ("all", "auto", "auto-all", "thumbsup")
         with self.lock:
+            n = 0
             if arg == "all":
-                n = len(self.grants)
+                n += len(self.grants)
                 self.grants.clear()
-            else:
-                n = 0
             if arg in ("all", "auto", "auto-all") and self.auto_all:
                 self.auto_all = None
                 n += 1
             if arg in ("all", "auto", "thumbsup") and self.thumbsup:
                 self.thumbsup = None
                 n += 1
-            if arg not in ("all", "auto", "auto-all", "thumbsup"):
+            if arg in ("all", "auto", "secrets", "secret-store") \
+                    and self.secret_store:
+                self.secret_store = None
+                n += 1
+            if arg not in window_args + ("secrets", "secret-store"):
                 hits = [k for k in self.grants if k.startswith(arg)]
                 if len(hits) != 1:
                     return {"ok": False,
@@ -839,19 +863,68 @@ class Daemon:
             return bool(self.thumbsup
                         and self.thumbsup["expires"] >= time.time())
 
-    def auto_all_hit(self, p: PendingRequest) -> bool:
-        """True if a live auto-approve window covers this request.
+    # -- retained secret values (page checkbox "Secrets ... behalten") ------
 
-        Requests that declare secret vars always ask — the stored password
-        can never stand in for values only the approver knows. A changed
-        login password drops the window (same defence as command grants).
+    def store_secrets(self, p: PendingRequest, secrets_d: dict,
+                      minutes: int) -> None:
+        """Keep the entered secret-var values in root RAM for the window.
+
+        Merged into any live store (names added/updated, window extended);
+        later requests whose declared names are fully covered may then
+        ride the auto-approve/thumbs-up window instead of asking.
         """
-        if p.secret_names:
-            return False
+        if not secrets_d:
+            return
+        with self.lock:
+            store = self.secret_store
+            if not store or store["expires"] < time.time():
+                store = {"values": {}, "expires": 0.0}
+                self.secret_store = store
+            store["values"].update(secrets_d)
+            store["expires"] = max(store["expires"],
+                                   time.time()) + minutes * 60
+            names = " ".join("$" + n for n in sorted(store["values"]))
+            left = int((store["expires"] - time.time()) / 60)
+        log(f"{p.id}: retained {len(secrets_d)} secret value(s) "
+            f"for {left} min")
+        self.wh.send_notice(
+            f"🔒 sudo {p.id}: secret values ({names}) retained for {left} "
+            f"min — later requests using them run without asking again. "
+            f"Revoke: python3 mcp_server.py revoke secrets")
+
+    def retained_secrets(self, p: PendingRequest) -> dict | None:
+        """Values covering every declared secret name of p, else None.
+
+        Empty requests (no secret vars) are trivially covered with {}.
+        """
+        if not p.secret_names:
+            return {}
+        self.sweep_grants()
+        with self.lock:
+            store = self.secret_store
+        if not store or store["expires"] < time.time():
+            return None
+        vals = store["values"]
+        if all(n in vals for n in p.secret_names):
+            return {n: vals[n] for n in p.secret_names}
+        return None
+
+    def auto_all_hit(self, p: PendingRequest) -> dict | None:
+        """Secrets to run with if a live auto-approve window covers p,
+        else None (ask on the page).
+
+        Requests with secret vars ride only on retained values (page
+        checkbox, full name coverage) — the stored password can never
+        stand in for values only the approver knows. A changed login
+        password drops the window (same defence as command grants).
+        """
+        retained = self.retained_secrets(p) if p.secret_names else {}
+        if p.secret_names and retained is None:
+            return None
         with self.lock:
             win = self.auto_all
         if not win or win["expires"] < time.time():
-            return False
+            return None
         if not verify_login_password(self.cfg["approve_user"],
                                      win["password"]):
             log("auto-approve window: password no longer valid — dropping")
@@ -861,8 +934,8 @@ class Daemon:
             with self.lock:
                 if self.auto_all is win:
                     self.auto_all = None
-            return False
-        return True
+            return None
+        return retained or {}
 
     def store_grant(self, gkey: str, password: str, secrets_d: dict,
                     minutes: int, label: str) -> None:
@@ -889,8 +962,11 @@ class Daemon:
                      ttl: int) -> tuple[str, str]:
         esc = html.escape
         # 👍 approves only while a thumbs-up window is live AND the request
-        # needs no secrets (secret values can only come from the page).
-        if self.thumbsup_active() and not p.secret_names:
+        # can run from it: secret-var requests need retained values (page
+        # checkbox), otherwise only the link approves.
+        if self.thumbsup_active() and (not p.secret_names
+                                       or self.retained_secrets(p)
+                                       is not None):
             deny_txt = ("👎 on this message = deny · 👍 APPROVES "
                         "right now (thumbs-up mode active)")
             deny_html = ("👎 on this message = deny · <b>👍 approves right "
@@ -1052,7 +1128,7 @@ class Daemon:
                         return finish("denied",
                                       {"detail": verdict[1],
                                        "approver": "approval page"})
-                    password, secrets_d, kind, minutes = verdict
+                    password, secrets_d, kind, minutes, keep = verdict
                     scope_str = "once" if kind == "once" \
                         else f"{kind}:{minutes}"
                     if kind == "same":
@@ -1062,6 +1138,8 @@ class Daemon:
                         self.start_auto_all(p, minutes, password)
                     elif kind == "thumbsup":
                         self.start_thumbsup(p, minutes)
+                    if keep:
+                        self.store_secrets(p, secrets_d, minutes)
                     if not p.result_ek:
                         ch.report(p.id, "done")  # legacy page, no results
                     return self.execute(
@@ -1069,17 +1147,19 @@ class Daemon:
                         approver=f"{cfg['approve_user']} via approve link "
                                  f"(password verified)",
                         password=password, scope=scope_str, source="url")
-            # Matrix watch in short slices: deny-only while a thumbs-up
-            # window is NOT live — and secret-var requests always stay
-            # deny-only, their values can only come from the link page
-            # (a 👍 would run them with empty env, silently).
+            # Matrix watch in short slices: deny-only unless a thumbs-up
+            # window is live AND this request can actually run from it —
+            # secret-var requests need retained values (page checkbox),
+            # a 👍 without them would run an empty env, silently.
+            retained = self.retained_secrets(p)
             try:
                 decision, actor = self.wait_matrix(
                     p, room_id, since_ts_ms,
                     min(deadline, time.monotonic() + 1.0), remind_at, emit,
                     watch_ids,
                     deny_only=not (self.thumbsup_active()
-                                   and not p.secret_names),
+                                   and (not p.secret_names
+                                        or retained is not None)),
                     approve_hint=hint, remind=remind_url)
             except ClientGone:
                 p.cancel.set()
@@ -1089,10 +1169,11 @@ class Daemon:
                     f"(thumbs-up mode)")
                 self.wh.send_notice(f"👍 sudo {p.id} approved via Matrix "
                                     f"by {actor} (thumbs-up mode)")
-                return self.execute(p, result, {},
+                return self.execute(p, result, retained or {},
                                     approver=f"{actor} via Matrix 👍 "
                                              f"(thumbs-up mode)",
-                                    scope="thumbsup",
+                                    scope="thumbsup"
+                                          + ("+secrets" if retained else ""),
                                     source="matrix-thumbsup")
             if decision == "deny":
                 ch.revoke(p.id)
@@ -1112,9 +1193,11 @@ class Daemon:
     def _consume_approval(self, p, key, ev, ch):
         """Decrypt + check one approval payload.
 
-        Returns (password, secrets, kind, minutes) on success — kind is
-        "once"|"same"|"all"|"thumbsup" — None to let the page retry, or
-        ("denied", reason) for unrecoverable problems.
+        Returns (password, secrets, kind, minutes, keep_secrets) on success
+        — kind is "once"|"same"|"all"|"thumbsup", keep_secrets is True when
+        the page asked to retain the entered secret values for the window —
+        None to let the page retry, or ("denied", reason) for unrecoverable
+        problems.
         """
         cfg = self.cfg
         import approve_client
@@ -1157,7 +1240,10 @@ class Daemon:
                                 f"permitted by daemon config — approved "
                                 f"once only")
         p.result_ek = str(blob.get("result_ek") or "")[:4096]
-        return password, secrets_d, kind, minutes
+        # the "Secrets … behalten" checkbox only makes sense together with
+        # a window that can reuse them (all/thumbsup), never for once/same
+        keep = bool(blob.get("keep_secrets")) and kind in ("all", "thumbsup")
+        return password, secrets_d, kind, minutes, keep
 
     # -- legacy Matrix approval (fallback; approval only via 👍 from Matrix) --
 
@@ -1610,7 +1696,7 @@ def main() -> int:
     p_can.add_argument("id", nargs="?", default="last")
     p_rev = sub.add_parser("revoke",
                            help="list/revoke grants + auto-approve/"
-                                "thumbs-up windows")
+                                "thumbs-up windows + retained secrets")
     p_rev.add_argument("what", nargs="?", default="list")
     args = parser.parse_args()
     args.cmd = args.cmd or "serve"

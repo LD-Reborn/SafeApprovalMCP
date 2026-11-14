@@ -56,7 +56,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.3"
+VERSION = "3.4"
 
 # --- WS opcode constants (RFC 6455 subset: text frames, ping/pong, close) ---
 OP_TEXT, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x8, 0x9, 0xA
@@ -839,6 +839,10 @@ PAGE = """<!doctype html>
       <label id="winrow" hidden>Zeitfenster
         <select id="minutes"></select>
       </label>
+      <label id="keeprow" class="keep" hidden>
+        <input id="keepsecrets" type="checkbox">
+        <span id="keeptxt"></span>
+      </label>
       <p id="scopewarn" class="warn" hidden></p>
       <div class="row">
         <button id="go" type="submit">&#128273; Freigeben</button>
@@ -878,6 +882,11 @@ input, select { width: 100%; margin-top: 4px; padding: 10px;
       border-radius: 8px; border: 1px solid #3a405a; background: #10121a;
       color: inherit; font: inherit; }
 #winrow[hidden] { display: none; }  /* label{display:block} would win */
+.keep { display: flex; align-items: center; gap: 8px; margin-top: 12px;
+      font-size: .88rem; color: #c6cbdb; }
+.keep input[type=checkbox] { width: auto; margin: 0; flex: none; }
+.keep span { margin: 0; }
+#keeprow[hidden] { display: none; }
 .row { display: flex; gap: 10px; margin-top: 20px; }
 button { flex: 1; padding: 12px; border-radius: 10px; border: 0;
       font: inherit; font-weight: 600; cursor: pointer;
@@ -949,10 +958,18 @@ function syncScope() {
   const kind = $('scope').value;
   const multi = kind !== 'once';
   $('winrow').hidden = !multi;
+  const hasSecrets = meta && meta.secrets && meta.secrets.length;
+  const keep = !hasSecrets || (kind !== 'all' && kind !== 'thumbsup');
+  if (keep) $('keepsecrets').checked = false;
+  $('keeprow').hidden = keep;
   const w = $('scopewarn');
   if (multi && SCOPE_WARN[kind]) {
     w.textContent = SCOPE_WARN[kind]; w.hidden = false;
   } else w.hidden = true;
+}
+
+function keepSecrets() {
+  return !$('keeprow').hidden && $('keepsecrets').checked;
 }
 
 function scopeValue() {
@@ -1045,6 +1062,11 @@ async function load() {
     msel.appendChild(opt(String(m), WIN_LABELS[m] || (m + ' Minuten')));
   }
   msel.value = String(wins[0]);
+  if (meta.secrets && meta.secrets.length) {
+    $('keeptxt').textContent = 'Secrets (' +
+      meta.secrets.map(n => '$' + n).join(', ') +
+      ') f\\u00fcr gew\\u00e4hlten Zeitraum behalten';
+  }
   sel.addEventListener('change', syncScope);
   syncScope();
   tick(); tickTimer = setInterval(tick, 1000);
@@ -1083,6 +1105,7 @@ async function approve(ev) {
     });
     const plain = new TextEncoder().encode(JSON.stringify(
       { v: 1, id: meta.id, password: pw, secrets, scope: scope,
+        keep_secrets: keepSecrets(),
         result_ek: result_ek, ts: Math.floor(Date.now() / 1000) }));
     const ct = await crypto.subtle.encrypt(
       { name: 'AES-GCM', iv }, aesKey, plain);

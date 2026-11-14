@@ -48,7 +48,12 @@ time-limited **Thumbs-Up-Mode** from the approval page for a chosen window.
   variables appear — `$VAR` mentions in the command are not auto-detected.
   The value is encrypted in the browser (WebCrypto), injected into the
   command's environment at exec time only, scrubbed from stdout/stderr,
-  and never visible to the agent or the relay.
+  and never visible to the agent or the relay. With a window scope armed
+  ("alle …" or "Thumbs-Up"), the page offers **"Secrets ($NAME, …) für
+  gewählten Zeitraum behalten"**: the entered values then stay in the
+  daemon's root RAM for the chosen Zeitfenster, so later requests
+  declaring exactly those names ride the window without asking again
+  (listed as `secret-store`, wiped by `revoke secrets` or expiry).
 - **Scope dropdown ("Freigabe-Scope") + Zeitfenster** — "Nur dieses eine
   Mal" is the default; every mode is "Einmalig + temporär …" and reveals a
   window dropdown (**10 Minuten / 30 Minuten / 1 Stunde**, configurable
@@ -58,17 +63,20 @@ time-limited **Thumbs-Up-Mode** from the approval page for a chosen window.
     without a new link (grant lives in root RAM only, listed by
     `sudo_status`, revocable with `revoke`).
   - **"… alle sudo-Anfragen automatisch"** — every sudo request runs
-    unattended for the window. Still enforced: the denylist, an internal
-    password re-check, and requests that declare secret vars (those always
-    ask on the page, since only the approver knows the values).
+    unattended for the window. Still enforced: the denylist and an
+    internal password re-check. Requests that declare secret vars ride
+    only if their values were retained via the checkbox (full name
+    coverage); otherwise they still ask on the page.
   - **"… Thumbs-Up-Mode aktivieren"** — for the window a 👍/yes in Matrix
     approves again *without password* (deliberately re-enables the single
     factor — only arm it while you are watching the room). Requests with
-    declared secret vars are excluded: 👍 on them only hints at the link,
-    where the values (and the password) are entered.
+    declared secret vars are excluded unless their values are retained:
+    👍 on them otherwise only hints at the link, where the values (and
+    the password) are entered.
   All windows are announced loudly in Matrix when enabled, expire on their
-  own, show up in `sudo_status`/`revoke list` as `auto-all`/`thumbsup` and
-  are revoked by `revoke auto` (or `revoke all`). Denylist substrings are
+  own, show up in `sudo_status`/`revoke list` as `auto-all`/`thumbsup`/
+  `secret-store` and are revoked by `revoke auto` (secrets alone:
+  `revoke secrets`; everything: `revoke all`). Denylist substrings are
   refused on every path, windows included; the daemon's `allow_scopes`
   config forbids modes entirely.
 - **Denylist** substrings are refused before anyone is even asked.
@@ -90,9 +98,10 @@ CLI (user side; approval is never possible from the CLI by design):
 python3 mcp_server.py status          # daemon + relay + grants + recent
 python3 mcp_server.py history -n 10   # recent completed requests
 python3 mcp_server.py cancel last     # cancel a pending request
-python3 mcp_server.py revoke list     # grants + active auto/thumbs-up windows
+python3 mcp_server.py revoke list     # grants + windows + retained secrets
 python3 mcp_server.py revoke auto     # revoke the time windows only
-python3 mcp_server.py revoke all      # revoke windows + "same command" grants
+python3 mcp_server.py revoke secrets  # drop retained secret values only
+python3 mcp_server.py revoke all      # revoke windows + grants + secrets
 ```
 
 ## Install
