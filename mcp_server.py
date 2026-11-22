@@ -408,9 +408,22 @@ class Webhooker:
             body["html"] = html_body
         return self._req("POST", "/webhook", body)
 
-    def send_notice(self, text: str) -> None:
+    def send_notice(self, text: str) -> str | None:
+        """Post an m.notice; returns its event_id (or None on failure)."""
         try:
-            self.send(text, msgtype="m.notice")
+            return self.send(text, msgtype="m.notice").get("event_id")
+        except Exception:
+            return None
+
+    def edit_notice(self, event_id: str | None, text: str) -> None:
+        """Edit a previous notice in place (m.replace via the webhooker's
+        'edit' field). No-op without an event_id."""
+        if not event_id:
+            return
+        try:
+            self._req("POST", "/webhook", {"text": text,
+                                           "msgtype": "m.notice",
+                                           "edit": event_id})
         except Exception:
             pass
 
@@ -656,12 +669,21 @@ class Daemon:
         if auto is not None:
             log(f"{p.id}: auto-approve window active — running without "
                 f"asking")
+            # No approval page exists on this path — the room message is the
+            # only audit trail of WHAT ran. It is EDITED to the outcome when
+            # the command finishes (one message, not two).
+            note = (f"⚡ sudo {p.id} auto-approved (time window): "
+                    f"{cap(cmd, 900)}")
+            if p.reason:
+                note += f" — reason: {cap(p.reason, 200)}"
+            note_evt = self.wh.send_notice(note)
             return self.execute(p, result, auto,
                                 approver="auto-approve window "
                                          "(password verified)",
                                 scope="auto-all"
                                       + ("+secrets" if auto else ""),
-                                source="auto-all")
+                                source="auto-all",
+                                notice_event=note_evt)
 
         # v3: URL approval via the relay is the default path.
         if self.channel is not None:
@@ -682,7 +704,8 @@ class Daemon:
 
     def execute(self, p: PendingRequest, result, secrets_d: dict,
                 approver: str, password: str = "", scope: str = "once",
-                source: str = "url") -> dict:
+                source: str = "url",
+                notice_event: str | None = None) -> dict:
         cfg = self.cfg
         cmd = cmdline_of(p.argv)
         timeout = int(p.timeout_s or cfg["command_timeout_s"])
@@ -704,7 +727,14 @@ class Daemon:
                                  "reason": p.reason, "status": "timeout",
                                  "approver": approver, "scope": scope,
                                  "source": source})
-            self.wh.send_notice(f"⏱ sudo {p.id} timed out after {timeout}s")
+            if notice_event:
+                self.wh.edit_notice(
+                    notice_event,
+                    f"⚡ sudo {p.id} auto-approved (time window) → ⏱ timed "
+                    f"out after {timeout}s\n{cap(cmd, 900)}")
+            else:
+                self.wh.send_notice(
+                    f"⏱ sudo {p.id} timed out after {timeout}s")
             self._send_page_result(p, {"status": "timeout", "command": cmd,
                                        "exit_code": None,
                                        "stdout": "",
@@ -713,6 +743,11 @@ class Daemon:
                            "detail": f"command timed out after {timeout}s",
                            "approver": approver})
         except Exception as exc:
+            if notice_event:
+                self.wh.edit_notice(
+                    notice_event,
+                    f"⚡ sudo {p.id} auto-approved (time window) → ❌ error: "
+                    f"{str(exc)[:300]}\n{cap(cmd, 900)}")
             self._send_page_result(p, {"status": "error", "command": cmd,
                                        "exit_code": None, "stdout": "",
                                        "stderr": str(exc)[:2000]})
@@ -724,9 +759,17 @@ class Daemon:
                              "reason": p.reason, "status": "done",
                              "exit_code": proc.returncode, "approver": approver,
                              "scope": scope, "source": source})
-        self.wh.send_notice(
-            f"{'✅' if ok else '❌'} sudo {p.id} finished: exit "
-            f"{proc.returncode}")
+        if notice_event:
+            edited = (f"⚡ sudo {p.id} auto-approved (time window) → "
+                      f"{'✅' if ok else '❌'} exit {proc.returncode}\n"
+                      f"{cap(cmd, 900)}")
+            if p.reason:
+                edited += f"\nreason: {cap(p.reason, 200)}"
+            self.wh.edit_notice(notice_event, edited)
+        else:
+            self.wh.send_notice(
+                f"{'✅' if ok else '❌'} sudo {p.id} finished: exit "
+                f"{proc.returncode}")
         log(f"{p.id}: done, exit {proc.returncode}")
         limit = int(cfg["max_output_chars"])
         out = self.scrub(cap(proc.stdout, limit), secrets_d, password)
