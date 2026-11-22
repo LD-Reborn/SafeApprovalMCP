@@ -54,6 +54,14 @@ time-limited **Thumbs-Up-Mode** from the approval page for a chosen window.
   daemon's root RAM for the chosen Zeitfenster, so later requests
   declaring exactly those names ride the window without asking again
   (listed as `secret-store`, wiped by `revoke secrets` or expiry).
+- **Auto-run web view** — commands executed inside an auto-approve window
+  get a view page on the relay (`#/a/<token>/<key>`): the AES-256-GCM key
+  travels in the URL *fragment* only, so the relay stays blind; the page
+  shows command, reason, exit code and the full scrubbed stdout/stderr
+  (regular approvals still show the short digest). Matrix gets one short
+  ⚡ line with the link, edited to ✅/❌ on completion. Views expire an
+  hour after the run (`auto_result_ttl_s`). No approval is possible from
+  a view.
 - **Scope dropdown ("Freigabe-Scope") + Zeitfenster** — "Nur dieses eine
   Mal" is the default; every mode is "Einmalig + temporär …" and reveals a
   window dropdown (**10 Minuten / 30 Minuten / 1 Stunde**, configurable

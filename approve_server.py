@@ -62,6 +62,10 @@ VERSION = "3.4"
 OP_TEXT, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x8, 0x9, 0xA
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MAX_FRAME = 64 * 1024
+# after PSK auth, the daemon channel may push larger sealed auto-run
+# results (full command output) through this relay; unauthenticated
+# connections stay capped at MAX_FRAME
+AUTHED_FRAME = 8 * 1024 * 1024
 
 DEFAULTS = {
     "bind": "127.0.0.1",
@@ -304,6 +308,7 @@ class ClientConn:
         self.peer = peer
         self.alive = True
         self.last_seen = time.time()
+        self.max_frame = MAX_FRAME
         self.write_lock = threading.Lock()
 
     def send(self, obj: dict) -> bool:
@@ -320,7 +325,7 @@ class ClientConn:
     def recv(self) -> dict:
         """Next text frame; pings answered in-line (write-locked)."""
         while True:
-            opcode, payload = ws_read_frame(self.rfile)
+            opcode, payload = ws_read_frame(self.rfile, self.max_frame)
             self.last_seen = time.time()
             if opcode == OP_PING:
                 try:
@@ -472,7 +477,12 @@ class Handler(BaseHTTPRequestHandler):
     def api_meta(self) -> None:
         token = self.bearer()
         e, state = REGISTRY.find(token)
-        if e is None or state in ("expired", "ok", "denied"):
+        if e is None or state == "expired":
+            self.send_generic_404()
+            return
+        # normal requests disappear from the page once answered; auto-run
+        # views stay readable until their (longer) tombstone expires
+        if e.state in ("ok", "denied") and not e.meta.get("auto"):
             self.send_generic_404()
             return
         e.hits += 1
@@ -493,6 +503,7 @@ class Handler(BaseHTTPRequestHandler):
             "secrets": e.meta.get("secrets", []),
             "secret_hints": e.meta.get("secret_hints", {}),
             "pubkey": e.pubkey,
+            "auto": bool(e.meta.get("auto")),
             "expires_in": max(0, int(e.expires - time.time())),
             "scope_kinds": scope_kinds(REGISTRY.cfg),
             "scope_windows": scope_windows(REGISTRY.cfg),
@@ -531,6 +542,9 @@ class Handler(BaseHTTPRequestHandler):
         e, state = REGISTRY.find(token)
         if e is None or state in ("expired", "ok", "denied"):
             self.send_generic_404()
+            return
+        if e.meta.get("auto"):
+            self.send_generic_404()  # auto-run views carry no decision
             return
         body = self.read_body()
         if body is None:
@@ -639,6 +653,7 @@ def serve_client_ws(handler: Handler) -> None:
         conn.abort()
         return
     conn.send({"op": "hello_ok", "ttl_s": int(REGISTRY.cfg["ttl_s"])})
+    conn.max_frame = AUTHED_FRAME  # authenticated daemon may push big results
     log(f"ws client-hello from {conn.peer} ({hello.get('client', '?')})")
     with CONN_LOCK:
         CONNECTIONS[cid] = conn
@@ -713,13 +728,20 @@ def handle_register(conn: ClientConn, msg: dict) -> None:
             if h:
                 secret_hints[k] = h
     pubkey = str(msg.get("pubkey") or "")
-    try:
-        raw = b64url_decode(pubkey)
-        if len(raw) < 200 or len(raw) > 800:
-            raise ValueError
-    except Exception:
-        conn.send({"op": "register_err", "id": rid, "error": "bad_pubkey"})
-        return
+    # auto-run view: no approval form, no page keypair — the daemon seals
+    # the result to an AES key that travels to the human in the URL
+    # fragment, so the relay needs no pubkey and serves no decision.
+    auto = msg.get("auto") is True
+    if not auto:
+        try:
+            raw = b64url_decode(pubkey)
+            if len(raw) < 200 or len(raw) > 800:
+                raise ValueError
+        except Exception:
+            conn.send({"op": "register_err", "id": rid, "error": "bad_pubkey"})
+            return
+    else:
+        pubkey = ""
     ttl = min(max(int(msg.get("ttl") or REGISTRY.cfg["ttl_s"]), 30),
               3600)
     token = secrets.token_urlsafe(32)
@@ -730,6 +752,8 @@ def handle_register(conn: ClientConn, msg: dict) -> None:
         "secrets": secrets_names,
         "secret_hints": secret_hints,
     }
+    if auto:
+        meta["auto"] = True
     e = REGISTRY.create(rid, token, meta, pubkey, ttl)
     e.conn = conn
     conn.send({"op": "registered", "id": rid, "token": token,
@@ -767,7 +791,26 @@ def handle_result(conn: ClientConn, msg: dict) -> None:
         log(f"auth-failed rid={rid} tok={short(e.token_hash)}")
     elif status in ("done", "denied", "cancelled", "error", "timeout"):
         sealed = isinstance(payload, dict) and payload.get("ct")
-        if sealed:
+        if sealed and e.meta.get("auto"):
+            # auto-run view: AES-GCM only (no ek); full output is allowed,
+            # the TTL is longer so the human can audit after the fact.
+            cap_ch = int(REGISTRY.cfg.get("auto_result_max_chars", 1200000))
+            iv = str(payload.get("iv") or "")
+            ct = str(payload.get("ct") or "")
+            if len(iv) > 64 or len(ct) > cap_ch:
+                # never truncate sealed data (would break GCM) — drop it
+                # whole; the state still reaches the page
+                REGISTRY.drop(rid, "ok" if status == "done" else status,
+                              tombstone_s=float(REGISTRY.cfg.get(
+                                  "auto_result_ttl_s", 3600)))
+                log(f"result-too-large rid={rid} ct={len(ct)} cap={cap_ch}")
+            else:
+                e.result = {"view": str(payload.get("view") or "aes")[:16],
+                            "iv": iv, "ct": ct}
+                REGISTRY.drop(rid, "ok" if status == "done" else status,
+                              tombstone_s=float(REGISTRY.cfg.get(
+                                  "auto_result_ttl_s", 3600)))
+        elif sealed:
             e.result = {k: str(payload.get(k) or "")[:4096]
                         for k in ("ek", "iv", "ct")}
             REGISTRY.drop(rid, "ok" if status == "done" else status,
@@ -936,6 +979,7 @@ const B64 = {
   },
 };
 let token = null, meta = null, pollTimer = null, tickTimer = null;
+let viewKey = null;   // auto-run view: AES key from the URL fragment only
 
 const KIND_LABELS = {
   same: 'Einmalig + tempor\\u00e4r diesen Befehl automatisch',
@@ -1014,6 +1058,15 @@ function tick() {
 }
 
 async function load() {
+  const mA = (location.hash || '').match(
+    /^#\\/a\\/([A-Za-z0-9_-]{20,100})\\/([A-Za-z0-9_-]{40,60})$/);
+  if (mA) {
+    token = mA[1];
+    try { viewKey = B64.urlToBytes(mA[2]); }
+    catch (e) { return dead('Ungültiger Schlüssel im Link.'); }
+    history.replaceState(null, '', location.pathname);
+    return loadAuto();
+  }
   const m = (location.hash || '').match(/^#\\/r\\/([A-Za-z0-9_-]{20,100})$/);
   if (!m) { $('hint').textContent =
     'Diese Seite zeigt Freigaben an. \\u00d6ffne den Link aus deiner ' +
@@ -1142,6 +1195,40 @@ async function showResult() {
   const r = await api('/api/v1/request/result');
   if (!r || r.gone || !r.ct) return;
   $('resbox').hidden = false;
+  if (r.view === 'aes') {
+    // auto-run view: AES-256-GCM, key from the URL fragment (never sent
+    // to the relay) — full scrubbed output, no result keypair needed
+    if (!viewKey) { $('ressum').textContent =
+      'Ausgabe vorhanden \\u2014 Schl\\u00fcssel liegt nur im vollst\\u00e4ndigen Link.';
+      return; }
+    try {
+      const aesKey = await crypto.subtle.importKey('raw', viewKey,
+        { name: 'AES-GCM' }, false, ['decrypt']);
+      const plain = await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: B64.urlToBytes(r.iv) }, aesKey,
+        B64.urlToBytes(r.ct));
+      const d = JSON.parse(new TextDecoder().decode(plain));
+      const ok = d.status === 'done' && d.exit_code === 0;
+      $('ressum').textContent =
+        (d.status === 'done' ? 'Ausgef\\u00fchrt'
+          : d.status === 'timeout' ? 'Zeit\\u00fcberschritten'
+          : d.status === 'error' ? 'Fehler'
+          : String(d.status || 'Beendet')) +
+        (d.exit_code === null || d.exit_code === undefined
+          ? '' : ' \\u00b7 exit ' + d.exit_code);
+      setStatus(ok ? '\\u2713 Ausgef\\u00fchrt.'
+        : d.status === 'timeout' ? '\\u23f1 Zeit\\u00fcberschritten.'
+        : d.status === 'error' ? '\\u274c Fehler bei der Ausf\\u00fchrung.'
+        : '\\u274c Exit-Code ' + d.exit_code, ok ? 'ok' : 'err');
+      let txt = d.stdout || '';
+      if (d.stderr) txt += (txt ? '\\n' : '') + '[stderr]\\n' + d.stderr;
+      $('resout').textContent = txt || '(keine Ausgabe)';
+    } catch (e) {
+      $('ressum').textContent = 'Ausgabe konnte nicht entschl\\u00fcsselt ' +
+        'werden \\u2014 Link vollst\\u00e4ndig ge\\u00f6ffnet?';
+    }
+    return;
+  }
   const enc = localStorage.getItem('isudo_rk_' + token);
   if (!enc) { $('ressum').textContent =
     'Ergebnis vorhanden \\u2014 zum Entschl\\u00fcsseln hier im Browser ' +
@@ -1189,6 +1276,49 @@ function poll() {
     else if (r.state === 'denied') return dead('Abgelehnt.');
     else if (r.state === 'done') finish('\\u2713 Ausgef\\u00fchrt.');
   }, 1500);
+}
+
+async function loadAuto() {
+  const r = await api('/api/v1/request');
+  if (r.gone) return dead('Diese Auto-Ansicht ist nicht (mehr) g\\u00fcltig ' +
+    '\\u2014 abgelaufen oder Link ung\\u00fcltig.');
+  if (!r.auto) return dead('Kein Auto-View: dieser Link geh\\u00f6rt zu ' +
+    'keiner Auto-Ausf\\u00fchrung.');
+  meta = r;
+  $('hint').hidden = true; $('req').hidden = false;
+  $('form').hidden = true;
+  document.querySelector('h1').textContent =
+    '\\u26a1 sudo-Auto-Ausf\\u00fchrung';
+  $('rid').textContent = 'Auto-Lauf ' + meta.id;
+  $('client').textContent = meta.client || '';
+  $('cmd').textContent = meta.command;
+  $('reason').textContent = meta.reason || '\\u2014';
+  document.title = 'sudo Auto ' + meta.id;
+  if (meta.expires_in > 0) { tick(); tickTimer = setInterval(tick, 1000); }
+  else $('count').textContent = 'Anzeige fast abgelaufen';
+  pollAuto();
+}
+
+function pollAuto() {
+  setStatus('Befehl l\\u00e4uft \\u2026');
+  const step = async () => {
+    const r = await api('/api/v1/request/status');
+    if (r.gone) { stopTimers();
+      setStatus('Ansicht abgelaufen \\u2014 Ergebnis zeitgel\\u00f6scht.',
+        'err');
+      showResult().catch(() => {}); return; }
+    if (r.limited) return;
+    if (r.has_result) { stopTimers(); showResult().catch(() => {}); }
+    else if (r.state === 'ok') { stopTimers();
+      setStatus('\\u2713 Beendet.', 'ok');
+      showResult().catch(() => {}); }
+    else if (r.state === 'denied') { stopTimers();
+      setStatus('Befehl zur\\u00fcckgezogen \\u2014 nicht ausgef\\u00fchrt.',
+        'err'); }
+    else if (r.state === 'expired') { stopTimers();
+      setStatus('Nicht ausgef\\u00fchrt \\u2014 abgelaufen.', 'err'); }
+  };
+  step(); pollTimer = setInterval(step, 3000);
 }
 
 load();

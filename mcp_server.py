@@ -456,6 +456,10 @@ class PendingRequest:
         # base64url SPKI of the page's ephemeral result key (set from the
         # approval blob when the page supports the E2EE result channel)
         self.result_ek = ""
+        # auto-run web view (no approval page): AES key held only here,
+        # URL contains the token + the key as fragment for the human
+        self.auto_view_key: bytes | None = None
+        self.auto_view_url = ""
 
 
 class Daemon:
@@ -669,17 +673,25 @@ class Daemon:
         if auto is not None:
             log(f"{p.id}: auto-approve window active — running without "
                 f"asking")
-            # No approval page exists on this path — the room message is the
-            # only audit trail of WHAT ran. It is EDITED to the outcome when
-            # the command finishes (one message, not two).
+            # No approval page exists on this path. An E2EE *view* is
+            # registered on the relay instead (command + full output,
+            # sealed to a key that travels in the URL fragment only); the
+            # room message stays one short line + link and is EDITED to
+            # the outcome when the command finishes.
+            view_url = self.open_auto_view(p, cmd)
             note = (f"⚡ sudo {p.id} auto-approved (time window): "
-                    f"{cap(cmd, 900)}")
+                    f"{cap(cmd, 160 if view_url else 900)}")
             if p.reason:
                 note += f" — reason: {cap(p.reason, 200)}"
+            if view_url:
+                note += f"\n🔍 {view_url}"
             note_evt = self.wh.send_notice(note)
+            with self.lock:
+                win_pw = (self.auto_all or {}).get("password", "")
             return self.execute(p, result, auto,
                                 approver="auto-approve window "
                                          "(password verified)",
+                                password=win_pw,
                                 scope="auto-all"
                                       + ("+secrets" if auto else ""),
                                 source="auto-all",
@@ -702,6 +714,27 @@ class Daemon:
 
     # -- execution ----------------------------------------------------------
 
+    def open_auto_view(self, p: PendingRequest, cmd: str) -> str:
+        """Register a web view for a window-auto-approved run on the
+        relay. Returns the human URL ('' if unavailable — chat falls back
+        to carrying the command itself). The AES view key never leaves
+        this process except via the URL fragment the human receives."""
+        if not self.cfg.get("report_results", True):
+            return ""
+        ch = self.channel
+        if ch is None or not ch.connected:
+            return ""
+        try:
+            import approve_client
+            ttl = max(60, int(self.cfg.get("approve_ttl_s", 300)))
+            url, vkey = ch.register_auto(p.id, cmd, p.reason or "", ttl)
+            p.auto_view_key = vkey
+            p.auto_view_url = url
+            return url
+        except Exception as exc:
+            log(f"{p.id}: auto-view registration failed: {exc}")
+            return ""
+
     def execute(self, p: PendingRequest, result, secrets_d: dict,
                 approver: str, password: str = "", scope: str = "once",
                 source: str = "url",
@@ -712,8 +745,18 @@ class Daemon:
         env = dict(RUN_ENV)
         env.update(secrets_d)
         log(f"{p.id}: approved ({approver}), running as uid={os.getuid()}")
-        if getattr(p, "result_ek", ""):
-            # page awaits the final result: extend its hold, then report
+
+        def edited_notice(sym: str, detail: str) -> str:
+            t = (f"⚡ sudo {p.id} auto-approved (time window) → {sym} "
+                 f"{detail}\n{cap(cmd, 160 if p.auto_view_url else 900)}")
+            if p.reason:
+                t += f"\nreason: {cap(p.reason, 200)}"
+            if p.auto_view_url:
+                t += f"\n🔍 {p.auto_view_url}"
+            return t
+
+        if getattr(p, "result_ek", "") or p.auto_view_key is not None:
+            # page/view awaits the final result: extend its hold
             try:
                 if self.channel and self.channel.connected:
                     self.channel.report(p.id, "executing")
@@ -730,8 +773,7 @@ class Daemon:
             if notice_event:
                 self.wh.edit_notice(
                     notice_event,
-                    f"⚡ sudo {p.id} auto-approved (time window) → ⏱ timed "
-                    f"out after {timeout}s\n{cap(cmd, 900)}")
+                    edited_notice("⏱", f"timed out after {timeout}s"))
             else:
                 self.wh.send_notice(
                     f"⏱ sudo {p.id} timed out after {timeout}s")
@@ -746,8 +788,7 @@ class Daemon:
             if notice_event:
                 self.wh.edit_notice(
                     notice_event,
-                    f"⚡ sudo {p.id} auto-approved (time window) → ❌ error: "
-                    f"{str(exc)[:300]}\n{cap(cmd, 900)}")
+                    edited_notice("❌", f"error: {str(exc)[:300]}"))
             self._send_page_result(p, {"status": "error", "command": cmd,
                                        "exit_code": None, "stdout": "",
                                        "stderr": str(exc)[:2000]})
@@ -760,12 +801,10 @@ class Daemon:
                              "exit_code": proc.returncode, "approver": approver,
                              "scope": scope, "source": source})
         if notice_event:
-            edited = (f"⚡ sudo {p.id} auto-approved (time window) → "
-                      f"{'✅' if ok else '❌'} exit {proc.returncode}\n"
-                      f"{cap(cmd, 900)}")
-            if p.reason:
-                edited += f"\nreason: {cap(p.reason, 200)}"
-            self.wh.edit_notice(notice_event, edited)
+            self.wh.edit_notice(
+                notice_event,
+                edited_notice("✅" if ok else "❌",
+                              f"exit {proc.returncode}"))
         else:
             self.wh.send_notice(
                 f"{'✅' if ok else '❌'} sudo {p.id} finished: exit "
@@ -774,10 +813,19 @@ class Daemon:
         limit = int(cfg["max_output_chars"])
         out = self.scrub(cap(proc.stdout, limit), secrets_d, password)
         err = self.scrub(cap(proc.stderr, limit), secrets_d, password)
-        self._send_page_result(p, {"status": "done", "command": cmd,
-                                   "exit_code": proc.returncode,
-                                   "stdout": cap(out, 3500),
-                                   "stderr": cap(err, 3500)})
+        summary = {"status": "done", "command": cmd,
+                   "exit_code": proc.returncode,
+                   "stdout": cap(out, 3500),
+                   "stderr": cap(err, 3500)}
+        if p.auto_view_key is not None:
+            # the auto-run view is the output store — show everything
+            # (secret values already scrubbed), not the short chat digest
+            big = int(cfg.get("auto_view_max_chars", 200000))
+            summary["stdout"] = cap(out, big)
+            summary["stderr"] = cap(err, big)
+            summary["approver"] = approver
+            summary["scope"] = scope
+        self._send_page_result(p, summary)
         return result({
             "ok": ok, "status": "done", "approver": approver, "scope": scope,
             "exit_code": proc.returncode, "stdout": out, "stderr": err,
@@ -785,18 +833,27 @@ class Daemon:
 
     def _send_page_result(self, p: PendingRequest, summary: dict) -> None:
         """Push an E2EE execution summary to the approval page, sealed to
-        the page's ephemeral result key; the relay stores ciphertext only."""
+        the page's ephemeral result key; the relay stores ciphertext only.
+        Window-auto-approved runs use the AES view key instead (no page
+        keypair exists on that path)."""
         ek = getattr(p, "result_ek", "")
-        if not ek or not self.cfg.get("report_results", True):
+        vkey = getattr(p, "auto_view_key", None)
+        if (not ek and not vkey) or not self.cfg.get("report_results", True):
             return
         try:
             import approve_client
             ch = self.channel
             if not ch or not ch.connected:
                 return
-            payload = approve_client.seal_payload(ek, summary)
-            ch.report(p.id, "done" if summary.get("exit_code") == 0
-                      else "error", payload=payload)
+            status = "done" if summary.get("exit_code") == 0 else "error"
+            if vkey is not None:
+                ch.report(p.id, status,
+                          payload=approve_client.seal_view(vkey, summary))
+                ch.done(p.id)
+                p.auto_view_key = None
+            else:
+                ch.report(p.id, status,
+                          payload=approve_client.seal_payload(ek, summary))
         except Exception as exc:
             log(f"{p.id}: page result push failed: {exc}")
 

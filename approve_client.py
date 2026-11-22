@@ -81,6 +81,17 @@ def open_payload(key, ek_b64: str, iv_b64: str, ct_b64: str) -> dict:
     return obj
 
 
+def seal_view(key: bytes, obj: dict) -> dict:
+    """Seal obj for an auto-run web view: plain AES-256-GCM under a random
+    view key that reaches the human only via the URL fragment (never sent
+    to the relay). No RSA: there is no approver session on this path."""
+    def b64u(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+    iv = secrets.token_bytes(12)
+    ct = AESGCM(key).encrypt(iv, json.dumps(obj).encode("utf-8"), None)
+    return {"view": "aes", "iv": b64u(iv), "ct": b64u(ct)}
+
+
 def seal_payload(spki_b64: str, obj: dict) -> dict:
     """Inverse of open_payload: encrypt obj to a page-generated RSA public
     key (SPKI base64url). Used for the E2EE result channel (exit code +
@@ -311,6 +322,46 @@ class ApproveChannel(threading.Thread):
         web = f"{base.scheme.replace('ws', 'http')}://{base.netloc}"
         url = f"{web}/#/r/{msg['token']}"
         return url, key
+
+    def register_auto(self, rid: str, command: str, reason: str,
+                      ttl_s: int, connect_timeout: float = 10.0
+                      ) -> tuple[str, bytes]:
+        """Register an auto-run VIEW (no approval round): returns
+        (view_url, aes_key). The key travels to the human inside the URL
+        fragment; seal the outcome with seal_view() when it is known.
+        Uses the normal register machinery so the "registered" reply is
+        routed; nothing ever waits for a decision on this rid — call
+        done(rid) after the final report()."""
+        if not self._connected.wait(connect_timeout):
+            raise ChannelError("approval channel not connected")
+        key = secrets.token_bytes(32)
+        reg = PendingReg()
+        with self._lock:
+            if not self._connected.is_set():
+                raise ChannelError("approval channel not connected")
+            self._pending[rid] = reg
+        try:
+            self._send({"op": "register", "id": rid, "command": command,
+                        "reason": reason, "auto": True, "ttl": int(ttl_s),
+                        "client": self.label})
+        except ChannelError:
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise
+        try:
+            msg = reg.q.get(timeout=15)
+        except queue.Empty:
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise ChannelError("no registration reply (channel lost)")
+        if msg.get("op") != "registered":
+            with self._lock:
+                self._pending.pop(rid, None)
+            raise ChannelError(f"registration refused: {msg}")
+        base = urllib.parse.urlsplit(self.url)
+        web = f"{base.scheme.replace('ws', 'http')}://{base.netloc}"
+        key_b64 = base64.urlsafe_b64encode(key).decode().rstrip("=")
+        return f"{web}/#/a/{msg['token']}/{key_b64}", key
 
     def wait(self, rid: str, timeout: float):
         """Next decision-ish event for rid: decision / expired / channel_down.
