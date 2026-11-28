@@ -16,6 +16,9 @@ Security properties (v3 design, agreed 2026-11-04):
   stored only as sha256; logs carry truncated hashes only.
 - GET only displays (link unfurlers do GET); POST carries the decision.
 - Rate limits per token and per IP; generic 404/410 for anything invalid.
+- Pages never poll: GET /api/v1/request/events (Bearer-authed fetch stream,
+  token stays out of URLs/access logs) pushes every state change as an
+  SSE-style data frame the instant the daemon or relay produces it.
 - TLS is terminated by nginx; this listens on 127.0.0.1 only.
 - Stdlib only. State is in-memory only (restart drops pending requests).
 
@@ -45,6 +48,7 @@ import hashlib
 import hmac
 import json
 import os
+import queue
 import re
 import secrets
 import socket
@@ -56,7 +60,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.4"
+VERSION = "3.5"
 
 # --- WS opcode constants (RFC 6455 subset: text frames, ping/pong, close) ---
 OP_TEXT, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x8, 0x9, 0xA
@@ -82,6 +86,7 @@ DEFAULTS = {
     "dead_after_s": 95,
     "result_ttl_s": 900,
     "exec_hold_s": 900,
+    "sse_heartbeat_s": 20,
     # --- time-limited scopes ("Zeitfenster" dropdown on the page) ---
     "scope_minutes": [10, 30, 60],
     "allow_scope_all": True,       # "Alle sudo-Anfragen automatisch"
@@ -258,15 +263,78 @@ class Registry:
 
     def drop(self, rid: str, state: str = "ok",
              tombstone_s: float = 120.0) -> None:
-        """Keep a tombstone so the page can poll a final state."""
+        """Keep a tombstone so the page can learn the final state."""
         with self.lock:
             e = self.by_rid.get(rid)
         if e:
             e.state = state
             e.tombstone = time.time() + tombstone_s
+            notify(e)
 
 
 REGISTRY: Registry  # set in main
+
+
+# ---------------------------------------------------------------------------
+# per-request pub/sub: open page streams subscribe, every state change
+# publishes a snapshot so pages receive updates pushed, never polled
+# ---------------------------------------------------------------------------
+
+TERMINAL_STATES = ("ok", "done", "denied", "cancelled", "error", "timeout",
+                   "expired")
+
+
+def snapshot(e: "Entry") -> dict:
+    """Public state of one request — metadata only, results stay sealed."""
+    return {"state": e.state,
+            "expires_in": max(0, int(e.expires - time.time())),
+            "has_result": bool(e.result)}
+
+
+class Broadcaster:
+    """rid -> list of page queues. Publishing is non-blocking: a stalled
+    page just drops coalesced snapshots and re-syncs on its next connect
+    (every stream starts with a fresh snapshot)."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.subs: dict[str, list[queue.Queue]] = {}
+
+    def subscribe(self, rid: str) -> queue.Queue:
+        q: queue.Queue = queue.Queue(maxsize=32)
+        with self.lock:
+            self.subs.setdefault(rid, []).append(q)
+        return q
+
+    def unsubscribe(self, rid: str, q: queue.Queue) -> None:
+        with self.lock:
+            lst = self.subs.get(rid) or []
+            if q in lst:
+                lst.remove(q)
+            if not lst:
+                self.subs.pop(rid, None)
+
+    def publish(self, rid: str, obj: dict, close: bool = False) -> None:
+        with self.lock:
+            targets = list(self.subs.get(rid) or [])
+            if close:
+                self.subs.pop(rid, None)
+        for q in targets:
+            try:
+                q.put_nowait(obj)
+                if close:
+                    q.put_nowait(None)  # sentinel: stream ends here
+            except queue.Full:
+                pass
+
+
+BROADCAST = Broadcaster()
+
+
+def notify(e: "Entry") -> None:
+    """Push the entry's current snapshot; terminal states also close the
+    streams — the page needs no further updates after them."""
+    BROADCAST.publish(e.rid, snapshot(e), close=e.state in TERMINAL_STATES)
 
 
 class RateLimiter:
@@ -470,6 +538,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/v1/request/result":
             self.api_result()
             return
+        if path == "/api/v1/request/events":
+            self.api_events()
+            return
         self.send_generic_404()
 
     # ---- API: meta for the page -----------------------------------------
@@ -530,6 +601,58 @@ class Handler(BaseHTTPRequestHandler):
             return
         log(f"result-served tok={short(e.token_hash)} rid={e.rid}")
         self.send_json(200, {"state": state, **e.result})
+
+    # ---- API: pushed state stream (replaces all page polling) -----------
+
+    def api_events(self) -> None:
+        """Pushed state stream for the page: one long-lived response of
+        SSE-style ``data: {snapshot}`` frames (plus ``:`` heartbeat comments).
+        Auth via the Bearer header — the token never appears in a URL and so
+        never reaches access logs. No polling, no token-hit budget spent:
+        one connection per open tab, updates arrive the moment they happen.
+        The stream closes right after the terminal snapshot."""
+        token = self.bearer()
+        e, state = REGISTRY.find(token)
+        if e is None or state == "expired":
+            self.send_generic_404()
+            return
+        q = BROADCAST.subscribe(e.rid)
+        try:
+            snap = snapshot(e)
+            self.send_response(200)
+            self.send_header("Content-Type",
+                             "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Accel-Buffering", "no")  # nginx: don't buffer
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Connection", "close")  # stream ends with socket
+            self.end_headers()
+            self.close_connection = True
+            self._sse(snap)
+            if snap["state"] in TERMINAL_STATES:
+                return
+            hb = max(2.0, float(REGISTRY.cfg.get("sse_heartbeat_s", 20)))
+            while True:
+                try:
+                    obj = q.get(timeout=hb)
+                except queue.Empty:
+                    self.wfile.write(b": ping\n\n")
+                    self.wfile.flush()
+                    continue
+                if obj is None:  # broadcaster closed this stream
+                    return
+                self._sse(obj)
+                if obj.get("state") in TERMINAL_STATES:
+                    return
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass  # browser tab closed — normal end of a stream
+        finally:
+            BROADCAST.unsubscribe(e.rid, q)
+
+    def _sse(self, obj: dict) -> None:
+        self.wfile.write(b"data: "
+                         + json.dumps(obj).encode("utf-8") + b"\n\n")
+        self.wfile.flush()
 
     # ---- API: decision ----------------------------------------------------
 
@@ -607,6 +730,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_generic_404()
             return
         log(f"approve-page tok={short(e.token_hash)} rid={e.rid} scope={scope}")
+        notify(e)  # push "sent" to every open tab of this request
         self.send_json(200, {"ok": True, "state": "sent"})
 
     def do_POST(self) -> None:  # noqa: N802
@@ -695,12 +819,16 @@ def serve_client_ws(handler: Handler) -> None:
         with CONN_LOCK:
             CONNECTIONS.pop(cid, None)
         # requests bound to a dead channel can never be approved
+        dropped = []
         with REGISTRY.lock:
             for e in list(REGISTRY.by_rid.values()):
                 if (e.conn is conn
                         and e.state in ("pending", "sent", "auth_failed")):
                     e.state = "expired"
                     e.tombstone = time.time() + 120
+                    dropped.append(e)
+        for e in dropped:
+            notify(e)
         log(f"ws client-left {conn.peer} (pending dropped)")
 
 
@@ -769,6 +897,7 @@ def handle_revoke(conn: ClientConn, msg: dict) -> None:
             and e.state in ("pending", "sent", "auth_failed")):
         e.state = "denied"
         e.tombstone = time.time() + 120
+        notify(e)
         log(f"revoked-by-client rid={rid} tok={short(e.token_hash)}")
 
 
@@ -783,11 +912,13 @@ def handle_result(conn: ClientConn, msg: dict) -> None:
     if status == "executing":
         hold = float(REGISTRY.cfg.get("exec_hold_s", 900))
         e.expires = max(e.expires, time.time() + hold)
+        notify(e)  # pushed countdown extension to the page
         log(f"executing rid={rid} hold=+{int(hold)}s")
     elif status == "auth_failed" and \
             e.attempts < int(REGISTRY.cfg["max_attempts"]):
         with REGISTRY.lock:
             e.state = "auth_failed"
+        notify(e)
         log(f"auth-failed rid={rid} tok={short(e.token_hash)}")
     elif status in ("done", "denied", "cancelled", "error", "timeout"):
         sealed = isinstance(payload, dict) and payload.get("ct")
@@ -827,6 +958,7 @@ def reaper() -> None:
         time.sleep(2)
         now = time.time()
         expired = []
+        gone = []
         with REGISTRY.lock:
             for e in list(REGISTRY.by_rid.values()):
                 if (e.expires < now
@@ -836,9 +968,14 @@ def reaper() -> None:
                     expired.append(e)
                 elif e.tombstone and e.tombstone < now:
                     REGISTRY.by_rid.pop(e.rid, None)
+                    gone.append(e.rid)
         for e in expired:
             push_to_conn(e.conn, {"op": "expired", "id": e.rid})
+            notify(e)
             log(f"expired rid={e.rid} tok={short(e.token_hash)}")
+        for rid in gone:
+            # safety net: streams that somehow outlived the tombstone
+            BROADCAST.publish(rid, {"state": "gone"}, close=True)
 
 
 # ---------------------------------------------------------------------------
@@ -861,7 +998,8 @@ PAGE = """<!doctype html>
 
   <section id="req" hidden>
     <p class="meta"><span id="rid"></span> &middot; <span id="client"></span>
-      &middot; l&auml;uft ab in <span id="count">-</span></p>
+      &middot; <span id="countwrap">l&auml;uft ab in
+      <span id="count">-</span></span></p>
     <h2>Befehl</h2>
     <pre id="cmd"></pre>
     <h2>Grund</h2>
@@ -978,7 +1116,8 @@ const B64 = {
     return btoa(s).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
   },
 };
-let token = null, meta = null, pollTimer = null, tickTimer = null;
+let token = null, meta = null, tickTimer = null;
+let streamAbort = null, streamStop = true;
 let viewKey = null;   // auto-run view: AES key from the URL fragment only
 
 const KIND_LABELS = {
@@ -1031,8 +1170,102 @@ function showFormErr(msg) { const b = $('errbox');
 function clearFormErr() { $('errbox').hidden = true; }
 $('errclose').onclick = clearFormErr;
 
-function stopTimers() { if (pollTimer) clearInterval(pollTimer);
-  if (tickTimer) clearInterval(tickTimer); pollTimer = tickTimer = null; }
+function stopTimers() { if (tickTimer) clearInterval(tickTimer);
+  tickTimer = null; streamStop = true;
+  if (streamAbort) { try { streamAbort.abort(); } catch (e) {}
+    streamAbort = null; } }
+
+// ---- pushed updates: one long-lived fetch stream, zero polling ----------
+let isAuto = false, backoffMs = 1500;
+
+function openStream() {
+  // fetch (not EventSource) so the token rides in the Authorization
+  // header and never in a URL. Every (re)connect starts with a fresh
+  // snapshot, so a reconnect after a relay restart can't strand the page.
+  streamStop = false;
+  (async function pump() {
+    while (!streamStop) {
+      try {
+        streamAbort = new AbortController();
+        const r = await fetch('/api/v1/request/events',
+          { headers: { 'Authorization': 'Bearer ' + token },
+            signal: streamAbort.signal });
+        if (r.status === 404) { onEvent({ state: 'gone' }); return; }
+        if (!r.ok || !r.body) { await nap(); continue; }
+        backoffMs = 1500;
+        const rd = r.body.getReader(), dec = new TextDecoder();
+        let buf = '';
+        for (;;) {
+          const got = await rd.read();
+          if (got.done) break;
+          buf += dec.decode(got.value, { stream: true });
+          let nl;
+          while ((nl = buf.indexOf('\\n\\n')) >= 0) {
+            const frame = buf.slice(0, nl); buf = buf.slice(nl + 2);
+            if (!frame.startsWith('data: ')) continue;  // heartbeat
+            let ev = null; try { ev = JSON.parse(frame.slice(6)); }
+            catch (e) { continue; }
+            if (ev) onEvent(ev);
+          }
+        }
+        if (streamStop) return;      // terminal or deliberate stop
+        await nap();                  // clean end -> reconnect for snapshot
+      } catch (e) {
+        if (streamStop) return;
+        await nap();                  // network hiccup -> reconnect
+      }
+    }
+  })();
+}
+
+function nap() {
+  return new Promise(res => setTimeout(res,
+    backoffMs = Math.min(backoffMs * 2, 8000)));
+}
+
+function hideForm() { $('form').hidden = true;
+  const cw = $('countwrap'); if (cw) cw.hidden = true; }
+
+function finishCard(msg, cls) { stopTimers(); hideForm();
+  setStatus(msg, cls); showResult().catch(() => {}); }
+
+function onEvent(ev) {
+  if (ev.state === 'gone')
+    return finishCard(isAuto
+      ? 'Ansicht abgelaufen \u2014 Ergebnis zeitgel\u00f6scht.'
+      : 'Anfrage nicht (mehr) g\u00fcltig.', 'err');
+  if (ev.state === 'pending' || ev.state === 'sent'
+      || ev.state === 'auth_failed') {
+    if (typeof ev.expires_in === 'number')
+      meta.expires_in = Math.max(meta.expires_in, ev.expires_in); }
+  if (isAuto) {
+    if (ev.has_result) { stopTimers(); hideForm();
+      showResult().catch(() => {}); return; }
+    if (ev.state === 'ok')
+      return finishCard('\u2713 Beendet.', 'ok');
+    if (ev.state === 'denied')
+      return finishCard('Befehl zur\u00fcckgezogen \u2014 nicht ' +
+        'ausgef\u00fchrt.', 'err');
+    if (ev.state === 'expired')
+      return finishCard('Nicht ausgef\u00fchrt \u2014 abgelaufen.', 'err');
+    return;
+  }
+  if (ev.state === 'sent') { hideForm();
+    setStatus('Warte auf Ausf\u00fchrung \u2026'); return; }
+  if (ev.state === 'auth_failed') {
+    $('form').hidden = false;
+    $('go').disabled = false; $('no').disabled = false;
+    if (document.activeElement !== $('pw')) {
+      $('pw').focus({ preventScroll: true }); $('pw').select(); }
+    showFormErr('Passwort falsch \u2014 bitte erneut versuchen.');
+    return; }
+  if (ev.state === 'ok')
+    return finishCard('\u2713 Ausgef\u00fchrt.', 'ok');
+  if (ev.state === 'denied')
+    return finishCard('Abgelehnt \u2014 nicht ausgef\u00fchrt.', 'err');
+  if (ev.state === 'expired')
+    return finishCard('Diese Anfrage ist abgelaufen.', 'err');
+}
 
 function dead(msg) { stopTimers(); $('req').hidden = true;
   $('hint').hidden = true; setStatus(msg, 'err');
@@ -1054,7 +1287,7 @@ function tick() {
   const m = Math.floor(Math.max(0, meta.expires_in) / 60);
   const s = Math.max(0, meta.expires_in) % 60;
   $('count').textContent = m + ':' + String(s).padStart(2, '0');
-  if (meta.expires_in <= 0) dead('Diese Anfrage ist abgelaufen.');
+  // the pushed 'expired' event finishes the card; no polling needed here
 }
 
 async function load() {
@@ -1125,6 +1358,8 @@ async function load() {
   tick(); tickTimer = setInterval(tick, 1000);
   $('form').addEventListener('submit', approve);
   $('no').addEventListener('click', denyPage);
+  isAuto = false;
+  openStream();  // revocations/expiry/approvals in other tabs arrive live
 }
 
 async function approve(ev) {
@@ -1174,7 +1409,9 @@ async function approve(ev) {
     if (r.gone) return dead('Anfrage nicht (mehr) g\\u00fcltig.');
     if (r.error === 'too_many_attempts')
       return dead('Zu viele Fehlversuche \\u2014 Anfrage beendet.');
-    poll();
+    // decision accepted: inputs vanish now, pushed events drive the rest
+    hideForm();
+    setStatus('Warte auf Ausf\u00fchrung \u2026');
   } catch (e) {
     showFormErr('Fehler: ' + e);
     $('go').disabled = false; $('no').disabled = false;
@@ -1185,7 +1422,7 @@ async function denyPage() {
   $('go').disabled = true; $('no').disabled = true;
   const r = await api('/api/v1/request/decision',
     { method: 'POST', body: JSON.stringify({ decision: 'deny' }) });
-  stopTimers(); $('req').hidden = true;
+  stopTimers(); hideForm();
   setStatus(r.gone ? 'Anfrage war schon erledigt.'
                    : 'Abgelehnt. Der Befehl wurde nicht ausgef\\u00fchrt.', 'ok');
 }
@@ -1257,27 +1494,6 @@ async function showResult() {
   }
 }
 
-function poll() {
-  setStatus('Warte auf Ausf\\u00fchrung \\u2026');
-  if (tickTimer) { clearInterval(tickTimer); tickTimer = null; }
-  const finish = (msg) => { stopTimers(); $('req').hidden = true;
-    setStatus(msg, 'ok'); showResult().catch(() => {}); };
-  pollTimer = setInterval(async () => {
-    const r = await api('/api/v1/request/status');
-    if (r.gone) { stopTimers(); $('req').hidden = true;
-      setStatus('Anfrage nicht (mehr) g\\u00fcltig.', 'err');
-      showResult().catch(() => {}); return; }
-    if (r.state === 'ok') finish('\\u2713 Ausgef\\u00fchrt.');
-    else if (r.state === 'auth_failed') {
-      $('go').disabled = false; $('no').disabled = false;
-      if (document.activeElement !== $('pw')) {
-        $('pw').focus({ preventScroll: true }); $('pw').select(); }
-      showFormErr('Passwort falsch \\u2014 bitte erneut versuchen.'); }
-    else if (r.state === 'denied') return dead('Abgelehnt.');
-    else if (r.state === 'done') finish('\\u2713 Ausgef\\u00fchrt.');
-  }, 1500);
-}
-
 async function loadAuto() {
   const r = await api('/api/v1/request');
   if (r.gone) return dead('Diese Auto-Ansicht ist nicht (mehr) g\\u00fcltig ' +
@@ -1296,29 +1512,9 @@ async function loadAuto() {
   document.title = 'sudo Auto ' + meta.id;
   if (meta.expires_in > 0) { tick(); tickTimer = setInterval(tick, 1000); }
   else $('count').textContent = 'Anzeige fast abgelaufen';
-  pollAuto();
-}
-
-function pollAuto() {
   setStatus('Befehl l\\u00e4uft \\u2026');
-  const step = async () => {
-    const r = await api('/api/v1/request/status');
-    if (r.gone) { stopTimers();
-      setStatus('Ansicht abgelaufen \\u2014 Ergebnis zeitgel\\u00f6scht.',
-        'err');
-      showResult().catch(() => {}); return; }
-    if (r.limited) return;
-    if (r.has_result) { stopTimers(); showResult().catch(() => {}); }
-    else if (r.state === 'ok') { stopTimers();
-      setStatus('\\u2713 Beendet.', 'ok');
-      showResult().catch(() => {}); }
-    else if (r.state === 'denied') { stopTimers();
-      setStatus('Befehl zur\\u00fcckgezogen \\u2014 nicht ausgef\\u00fchrt.',
-        'err'); }
-    else if (r.state === 'expired') { stopTimers();
-      setStatus('Nicht ausgef\\u00fchrt \\u2014 abgelaufen.', 'err'); }
-  };
-  step(); pollTimer = setInterval(step, 3000);
+  isAuto = true;
+  openStream();  // result/state arrive pushed, no polling
 }
 
 load();

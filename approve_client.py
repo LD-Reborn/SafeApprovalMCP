@@ -168,6 +168,13 @@ class WsConn:
             raise ChannelError("bad Sec-WebSocket-Accept")
 
     def close(self) -> None:
+        # shutdown() first: sock.close() alone does not send FIN while the
+        # makefile() rfile/wfile still reference the fd — the relay would
+        # hold this session (and its pending requests) for dead_after_s.
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
         try:
             self.sock.close()
         except Exception:

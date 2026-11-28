@@ -23,7 +23,7 @@ agent ──sudo_run(cmd, reason, secret_vars)──▶ MCP forwarder ──unix
                                                                         │ 3. Matrix: "approval pending" + link
                                                                         │    https://approve.host/#/r/<token>
                                                                         │    (token = URL fragment → never in any log)
-   you ── open link ──▶ relay page ── GET meta (Bearer token) ────────────┤
+   you ── open link ──▶ relay page ── GET meta + events (Bearer) ─────────┤
        reads command/reason/secrets, types password ──▶ RSA-OAEP+AES-GCM │ 4. relay forwards ciphertext
                                                                         │    over the already-open WSS
                                                                         │ 5. decrypt, PAM verify (pam_check)
@@ -41,6 +41,14 @@ single-factor weakness this replaces) — unless you *explicitly* enable the
 time-limited **Thumbs-Up-Mode** from the approval page for a chosen window.
 
 ## Features
+
+- **Pushed page updates** — the approval page opens one long-lived
+  `GET /api/v1/request/events` stream (Bearer-authed fetch, token stays out
+  of URLs and access logs) and reacts to pushed state snapshots the moment
+  they happen: decision accepted, execution hold, wrong password, terminal
+  result. Zero polling, so open tabs can no longer exhaust the relay rate
+  limit. On completion the page keeps the command/reason in view and only
+  hides the input fields, showing the sealed result inline.
 
 - **Named secrets as variables** — `sudo_run(secret_vars=["GIT_TOKEN"])`
   declares an input field on the approval page; add an explanation for the
