@@ -3,15 +3,16 @@
 // page behavior end to end: form hides after the decision, auth_failed shows
 // it again, the result appears INLINE (request card stays visible), and the
 // page never issues a single /request/status poll.
-// usage: node test_js_page.mjs <base_url> <token> <pw> <appjs_file> <ok|auth>
+// usage: node test_js_page.mjs <base_url> <token> <pw> <appjs_file> <ok|auth|dead>
 import { webcrypto } from 'node:crypto'; // node < 19 has no global crypto
-globalThis.crypto = globalThis.crypto || webcrypto;
+if (!globalThis.crypto) // node >= 19: crypto exists but is getter-only
+  Object.defineProperty(globalThis, 'crypto', { value: webcrypto });
 import fs from 'node:fs';
 import vm from 'node:vm';
 
 const [,, BASE, TOK, PW, JSFILE, MODE] = process.argv;
 if (!BASE || !TOK || !PW || !JSFILE || !MODE) {
-  console.error('usage: node test_js_page.mjs <base> <token> <pw> <appjs> <ok|auth>');
+  console.error('usage: node test_js_page.mjs <base> <token> <pw> <appjs> <ok|auth|dead>');
   process.exit(2);
 }
 const calls = [];
@@ -78,6 +79,29 @@ vm.runInThisContext(fs.readFileSync(JSFILE, 'utf8'), { filename: 'app.js' });
 try {
   await until(() => getEl('req').hidden === false
     && getEl('cmd').textContent.length > 0, 10000, 'form rendered');
+  if (MODE === 'dead') {
+    // re-opening a finished request: command+reason stay readable, the
+    // decision UI and countdown are gone, outcome shown in the status
+    await until(() => getEl('form').hidden === true
+      && getEl('status').textContent.length > 0, 10000, 'read-only card');
+    const fail = [];
+    if (getEl('req').hidden !== false) {
+      fail.push('#req (command/reason) must stay visible for finished reqs'); }
+    if (!getEl('cmd').textContent.includes('echo hi')) {
+      fail.push('command missing: ' + getEl('cmd').textContent); }
+    if (getEl('countwrap').hidden !== true) {
+      fail.push('countdown should be hidden for finished reqs'); }
+    const st = getEl('status').textContent;
+    if (!/abgelaufen|abgelehnt/.test(st)) {
+      fail.push('status text wrong: ' + st); }
+    if (calls.some((c) => c.includes('/request/events'))) {
+      fail.push('finished page must not open the event stream'); }
+    if (fail.length) {
+      console.error('CHECKS FAILED:\n - ' + fail.join('\n - '));
+      process.exit(1); }
+    console.log(`PAGE-RUNTIME-OK mode=${MODE} status=${st}`);
+    process.exit(0);
+  }
   getEl('pw').value = PW;
   submit();
   if (MODE === 'auth') {
@@ -94,7 +118,8 @@ try {
   if (!getEl('status').textContent.includes('Ausgef')) {
     fail.push('status text wrong: ' + getEl('status').textContent); }
   if (!getEl('resout').textContent.includes('JS-PUSH-OUT')) {
-    fail.push('inline result missing: '
+    fail.push('inline result missing: ressum='
+      + JSON.stringify(getEl('ressum').textContent) + ' resout='
       + JSON.stringify(getEl('resout').textContent.slice(0, 80))); }
   if (getEl('req').hidden !== false) {
     fail.push('#req (command/reason) must stay visible after completion'); }

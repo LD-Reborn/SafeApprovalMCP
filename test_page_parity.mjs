@@ -3,7 +3,8 @@
 // usage: node test_page_parity.mjs <spki_b64url> [payload_b64url(json)]
 //        (payload defaults to a fixed test blob) -> prints {ek,iv,ct} json
 import { webcrypto } from 'node:crypto';  // node < 19 has no global crypto
-globalThis.crypto = globalThis.crypto || webcrypto;
+if (!globalThis.crypto) // node >= 19: crypto exists but is getter-only
+  Object.defineProperty(globalThis, 'crypto', { value: webcrypto });
 
 const spki = process.argv[2];
 if (!spki) { console.error('usage: node test_page_parity.mjs <spki> [payload_b64url]'); process.exit(2); }

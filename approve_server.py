@@ -60,7 +60,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "3.5"
+VERSION = "3.6"
 
 # --- WS opcode constants (RFC 6455 subset: text frames, ping/pong, close) ---
 OP_TEXT, OP_CLOSE, OP_PING, OP_PONG = 0x1, 0x8, 0x9, 0xA
@@ -262,8 +262,11 @@ class Registry:
         return None, None
 
     def drop(self, rid: str, state: str = "ok",
-             tombstone_s: float = 120.0) -> None:
-        """Keep a tombstone so the page can learn the final state."""
+             tombstone_s: float | None = None) -> None:
+        """Keep a tombstone so the page can learn the final state — and
+        stay readable (command/reason, no decision UI) for that window."""
+        if tombstone_s is None:
+            tombstone_s = float(self.cfg.get("result_ttl_s", 900))
         with self.lock:
             e = self.by_rid.get(rid)
         if e:
@@ -282,6 +285,11 @@ REGISTRY: Registry  # set in main
 
 TERMINAL_STATES = ("ok", "done", "denied", "cancelled", "error", "timeout",
                    "expired")
+
+
+def view_ttl() -> float:
+    """How long a finished request stays readable on the page (its tombstone)."""
+    return float(REGISTRY.cfg.get("result_ttl_s", 900))
 
 
 def snapshot(e: "Entry") -> dict:
@@ -548,26 +556,26 @@ class Handler(BaseHTTPRequestHandler):
     def api_meta(self) -> None:
         token = self.bearer()
         e, state = REGISTRY.find(token)
-        if e is None or state == "expired":
+        if e is None:
             self.send_generic_404()
             return
-        # normal requests disappear from the page once answered; auto-run
-        # views stay readable until their (longer) tombstone expires
-        if e.state in ("ok", "denied") and not e.meta.get("auto"):
-            self.send_generic_404()
-            return
+        # finished requests (expired/ok/denied) stay readable until their
+        # tombstone expires: the page re-renders command+reason read-only
+        # (no decision UI). Only *live* requests need a reachable client.
         e.hits += 1
         if e.hits > int(REGISTRY.cfg["max_token_hits"]):
             REGISTRY.drop(e.rid, "expired")
             log(f"hits-exceeded tok={short(e.token_hash)}")
             self.send_generic_404()
             return
-        if e.conn is None or not e.conn.alive:
+        if state in ("pending", "sent", "auth_failed") and \
+                (e.conn is None or not e.conn.alive):
             self.send_generic_404()  # client gone -> nothing to approve
             return
-        log(f"view tok={short(e.token_hash)} rid={e.rid}")
+        log(f"view tok={short(e.token_hash)} rid={e.rid} state={state}")
         self.send_json(200, {
             "id": e.rid,
+            "state": state,
             "command": e.meta.get("command", ""),
             "reason": e.meta.get("reason", ""),
             "client": e.meta.get("client", ""),
@@ -584,7 +592,7 @@ class Handler(BaseHTTPRequestHandler):
     def api_status(self) -> None:
         token = self.bearer()
         e, state = REGISTRY.find(token)
-        if e is None or state == "expired":
+        if e is None:
             self.send_generic_404()
             return
         self.send_json(200, {"state": state,
@@ -613,7 +621,7 @@ class Handler(BaseHTTPRequestHandler):
         The stream closes right after the terminal snapshot."""
         token = self.bearer()
         e, state = REGISTRY.find(token)
-        if e is None or state == "expired":
+        if e is None:
             self.send_generic_404()
             return
         q = BROADCAST.subscribe(e.rid)
@@ -825,7 +833,7 @@ def serve_client_ws(handler: Handler) -> None:
                 if (e.conn is conn
                         and e.state in ("pending", "sent", "auth_failed")):
                     e.state = "expired"
-                    e.tombstone = time.time() + 120
+                    e.tombstone = time.time() + view_ttl()
                     dropped.append(e)
         for e in dropped:
             notify(e)
@@ -896,7 +904,7 @@ def handle_revoke(conn: ClientConn, msg: dict) -> None:
     if (e is not None and e.conn is conn
             and e.state in ("pending", "sent", "auth_failed")):
         e.state = "denied"
-        e.tombstone = time.time() + 120
+        e.tombstone = time.time() + view_ttl()
         notify(e)
         log(f"revoked-by-client rid={rid} tok={short(e.token_hash)}")
 
@@ -964,7 +972,7 @@ def reaper() -> None:
                 if (e.expires < now
                         and e.state in ("pending", "sent", "auth_failed")):
                     e.state = "expired"
-                    e.tombstone = now + 120
+                    e.tombstone = now + view_ttl()
                     expired.append(e)
                 elif e.tombstone and e.tombstone < now:
                     REGISTRY.by_rid.pop(e.rid, None)
@@ -1267,7 +1275,11 @@ function onEvent(ev) {
     return finishCard('Diese Anfrage ist abgelaufen.', 'err');
 }
 
-function dead(msg) { stopTimers(); $('req').hidden = true;
+function dead(msg) {
+  // request card already rendered -> keep command+reason visible, hide
+  // only the decision UI (same as on success); nothing loaded -> plain msg
+  if (meta && !$('req').hidden) return finishCard(msg, 'err');
+  stopTimers(); $('req').hidden = true;
   $('hint').hidden = true; setStatus(msg, 'err');
   showResult().catch(() => {}); }
 
@@ -1355,10 +1367,18 @@ async function load() {
   }
   sel.addEventListener('change', syncScope);
   syncScope();
+  isAuto = false;
+  // re-opening a finished request (within its tombstone window): show
+  // command+reason read-only, hide the decision UI, state the outcome
+  if (meta.state === 'ok')
+    return finishCard('\u2713 Bereits ausgeführt.', 'ok');
+  if (meta.state === 'denied')
+    return finishCard('Bereits abgelehnt \u2014 nicht ausgeführt.', 'err');
+  if (meta.state === 'expired')
+    return finishCard('Diese Anfrage ist abgelaufen.', 'err');
   tick(); tickTimer = setInterval(tick, 1000);
   $('form').addEventListener('submit', approve);
   $('no').addEventListener('click', denyPage);
-  isAuto = false;
   openStream();  // revocations/expiry/approvals in other tabs arrive live
 }
 

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Runtime page test (v3.5): runs the ACTUAL served app.js in Node's WebCrypto
 against a live relay + simulated daemon channel, driving real approve and
-auth_failed-retry flows; the result is sealed to the page's own result keypair
+auth_failed-retry flows plus read-only re-open of expired/denied requests; the
+result is sealed to the page's own result keypair
 (read out of the E2EE decision blob) so the page must decrypt it and show it
 inline. Asserts the page never issues a /request/status poll.
 Requires node(>=18) + cryptography; skips gracefully if absent."""
+import json
 import os
 import shutil
 import subprocess
@@ -12,6 +14,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from http.server import ThreadingHTTPServer
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -111,6 +114,32 @@ def run_page(mode, rid, summary, pw="hunter2"):
           "" if "PAGE-RUNTIME-OK" in out else "-> " + out[-250:])
 
 
+def run_dead(rid, how):
+    """Re-open a finished request (expired/denied): the harness (mode dead)
+    asserts command stays visible, decision UI gone, outcome shown."""
+    url, key = ch.register(rid, "bash -c echo hi", f"{rid} dead test",
+                           [], 120)
+    token = url.split("#/r/")[1]
+    if how == "expired":
+        e, _ = approve_server.REGISTRY.find(token)
+        e.expires = time.time() - 1  # reaper/find now report 'expired'
+    else:
+        req = urllib.request.Request(
+            BASE + "/api/v1/request/decision",
+            data=json.dumps({"decision": "deny"}).encode(),
+            headers={"Authorization": "Bearer " + token,
+                     "Content-Type": "application/json"}, method="POST")
+        urllib.request.urlopen(req).read()
+    proc = subprocess.run(
+        [NODE, os.path.join(HERE, "test_js_page.mjs"), BASE, token, "x",
+         APPJS, "dead"],
+        capture_output=True, text=True, timeout=120)
+    out = (proc.stdout + proc.stderr).strip()
+    print("    node:", out.replace("\n", " | ")[:300])
+    check(f"page runtime [dead-{how}]", "PAGE-RUNTIME-OK" in out,
+          "" if "PAGE-RUNTIME-OK" in out else "-> " + out[-250:])
+
+
 SUMMARY = {"status": "done", "command": "bash -c echo hi", "exit_code": 0,
            "stdout": "JS-PUSH-OUT ok", "stderr": "ein warning"}
 
@@ -119,6 +148,12 @@ run_page("ok", "s-js-1", SUMMARY)
 
 print("== page runtime: auth_failed -> form returns -> retry -> result ==")
 run_page("auth", "s-js-2", SUMMARY)
+
+print("== page runtime: expired request re-opens read-only (cmd stays) ==")
+run_dead("s-js-3", "expired")
+
+print("== page runtime: denied request re-opens read-only (cmd stays) ==")
+run_dead("s-js-4", "denied")
 
 ch.stop()
 srv.shutdown()

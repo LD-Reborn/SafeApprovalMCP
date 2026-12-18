@@ -5,7 +5,8 @@
 //   node test_result_parity.mjs gen                      -> {"spki":..., "jwk":{...}}
 //   node test_result_parity.mjs open <jwk_json> <sealed> -> plaintext json
 import { webcrypto } from 'node:crypto';  // node < 19 has no global crypto
-globalThis.crypto = globalThis.crypto || webcrypto;
+if (!globalThis.crypto) // node >= 19: crypto exists but is getter-only
+  Object.defineProperty(globalThis, 'crypto', { value: webcrypto });
 const pad = s => s + '='.repeat((4 - s.length % 4) % 4);
 const B64 = {
   urlToBytes(s) {

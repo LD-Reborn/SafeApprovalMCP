@@ -306,16 +306,23 @@ def main() -> int:
     ev = ch.wait("s-e2e-4", 2)
     check("expired on channel", ev and ev.get("op") == "expired",
           f"(got {ev})")
-    st, _ = api("/api/v1/request", tok4)
-    check("expired token -> 404", st == 404)
+    st, ev4 = api("/api/v1/request", tok4)
+    check("expired token -> readable (state=expired)",
+          st == 200 and ev4.get("state") == "expired"
+          and ev4.get("command") == "sleep 999", f"(got {st} {ev4})")
+    st, _ = api("/api/v1/request/decision", tok4, "POST",
+                {"decision": "deny"})
+    check("expired token: decision still 404", st == 404)
 
     print("== 7. revoke by client (Matrix 👎) ==")
     url5, _ = ch.register("s-e2e-5", "echo hi", "revoke test", [], 300)
     tok5 = url5.split("/r/")[1]
     ch.revoke("s-e2e-5")
     time.sleep(0.5)
-    st, _ = api("/api/v1/request", tok5)
-    check("revoked token -> 404", st == 404)
+    st, rv = api("/api/v1/request", tok5)
+    check("revoked token -> readable (state=denied)",
+          st == 200 and rv.get("state") == "denied"
+          and rv.get("command") == "echo hi", f"(got {st} {rv})")
 
     print("== 8. secret_vars: declared only + hints ==")
     import mcp_server
