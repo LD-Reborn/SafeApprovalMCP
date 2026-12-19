@@ -1154,6 +1154,18 @@ class Daemon:
             ttl = float(cfg.get("vault_ttl_s") or 300)
         one_time = bool(msg.get("one_time", True))
         require = bool(msg.get("require_approval", False))
+        # optional caller binding: regex matched against the fetcher's
+        # 'comm(pid,uid)' — handles are bearer tokens otherwise, and the
+        # socket group may include more processes than intended (e.g. an
+        # agent shell running as the same user).
+        allowed = str(msg.get("allowed_caller") or "").strip()[:200]
+        if allowed:
+            try:
+                re.compile(allowed)
+            except re.error as exc:
+                return {"ok": False, "status": "error",
+                        "detail": f"allowed_caller is not a valid regex: "
+                                  f"{exc}"}
         self.sweep_vault()
         with self.lock:
             if len(self.vault) >= int(cfg.get("vault_max_entries") or 16):
@@ -1166,14 +1178,29 @@ class Daemon:
                 "value": value, "label": label,
                 "expires": time.time() + ttl, "created": utc_stamp(),
                 "reads": 0, "one_time": one_time,
-                "require_approval": require,
+                "require_approval": require, "allowed_caller": allowed,
                 "stored_by": caller, "fetched_by": "",
             }
         log(f"vault: stored {handle} ({label!r}, {int(ttl)}s, "
-            f"one_time={one_time}, approval={require}) by {caller}")
+            f"one_time={one_time}, approval={require}"
+            + (f", caller~/{allowed}/" if allowed else "")
+            + f") by {caller}")
         return {"ok": True, "status": "stored", "handle": handle,
                 "label": label, "ttl_s": int(ttl), "one_time": one_time,
-                "require_approval": require}
+                "require_approval": require, "allowed_caller": allowed}
+
+    def caller_allowed(self, entry: dict, caller: str) -> bool:
+        """Fetch-time caller binding (see vault_store.allowed_caller).
+        Unresolvable peer labels ('unknown') never satisfy a binding."""
+        allowed = entry.get("allowed_caller") or ""
+        if not allowed:
+            return True
+        if caller == "unknown":
+            return False
+        try:
+            return bool(re.search(allowed, caller))
+        except re.error:
+            return False
 
     def vault_entry(self, handle: str) -> dict | None:
         self.sweep_vault()
@@ -1215,6 +1242,7 @@ class Daemon:
                      "expires_in_s": max(0, int(e["expires"] - now)),
                      "one_time": e["one_time"],
                      "require_approval": e["require_approval"],
+                     "allowed_caller": e.get("allowed_caller", ""),
                      "reads": e["reads"], "created": e["created"],
                      "stored_by": e["stored_by"],
                      "fetched_by": e["fetched_by"]}
@@ -1828,6 +1856,23 @@ class Handler(socketserver.StreamRequestHandler):
                                              "(unknown, expired, or already "
                                              "used)"}})
             return
+        if not app.caller_allowed(entry, caller):
+            # bound to a different fetcher — refuse BEFORE any approval
+            # round, so a wrong caller cannot even burn the human's prompts
+            app.append_history({"ts": utc_stamp(), "id": handle,
+                                 "kind": "secret",
+                                 "command": f"secret '{entry['label']}'",
+                                 "reason": cap(reason, 300),
+                                 "status": "caller_denied",
+                                 "approver": caller, "source": "vault"})
+            log(f"vault: {handle} fetch by {caller} refused "
+                f"(allowed_caller=/{entry['allowed_caller']}/)")
+            self.reply({"result": {
+                "ok": False, "status": "caller_denied",
+                "detail": "this entry is bound to a different fetcher "
+                          "(allowed_caller) — ask the process the entry "
+                          "names"}})
+            return
         if entry["require_approval"]:
             title = (f"🔑 release secret '{entry['label']}'"
                      f" to {caller}")
@@ -2195,7 +2240,9 @@ def cmd_secrets(_args) -> int:
     for e in secrets:
         print(f"{e['handle']}  {e['expires_in_s']:>5}s left  "
               f"one_time={e['one_time']}  approval={e['require_approval']}  "
-              f"{e['label']}  (stored by {e['stored_by']})")
+              + (f"caller~/{e['allowed_caller']}/  "
+                 if e.get("allowed_caller") else "")
+              + f"{e['label']}  (stored by {e['stored_by']})")
     return 0
 
 

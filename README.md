@@ -182,10 +182,18 @@ type_into_focused_window(got["value"])    # value lives for microseconds
 - `require_approval: true` makes each fetch run a full approval round on
   the normal approval page ("🔑 release secret '…' to
   firefox(pid,…)") — the strongest setting for passwords.
+- **Handles are bearer tokens** — anyone with the handle and socket access
+  could fetch them. `allowed_caller="<regex>"` binds an entry to the
+  fetching process's `comm(pid,uid)` (e.g. `r"^firefox\("`); every other
+  process gets `caller_denied` (logged, refused *before* any approval
+  prompt fires). Use it wherever the fetcher is known in advance.
 - Values move **process → daemon → process** over the Unix socket. The
   gatekeeping is the socket's file permission (`socket_group`) plus the
-  optional approval round; give only the MCP servers that need it
-  membership in that group.
+  optional caller binding and approval round; give only the MCP servers
+  that need it membership in that group. Remember that anything running
+  as a socket-group member (including agent shells!) can at least *ask* —
+  `require_approval` is what keeps a compromised agent out, because only
+  the human holds the password.
 - Fetches/approvals can block for minutes (approval TTL) — run them in a
   worker thread.
 

@@ -117,17 +117,22 @@ class SafeApproval:
 
     def secret_store(self, value: str, label: str = "", ttl_s=None,
                      one_time: bool = True,
-                     require_approval: bool = False) -> dict:
+                     require_approval: bool = False,
+                     allowed_caller: str | None = None) -> dict:
         """Store a value in the daemon's RAM vault → {"handle": "sec-…"}.
 
         Only the handle should ever reach chat, tool arguments or logs.
         require_approval=True gates EVERY fetch with a fresh approval
         round (recommended for passwords); one_time=False allows repeated
-        reads until the TTL expires."""
+        reads until the TTL expires. allowed_caller is an optional regex
+        matched against the fetching process's 'comm(pid,uid)' — with it
+        set, no other process can fetch the value even with the handle
+        (e.g. r"^firefox\\(" for a known runner)."""
         return self.call({"op": "secret_store", "value": value,
                           "label": label, "ttl_s": ttl_s,
                           "one_time": one_time,
-                          "require_approval": require_approval})
+                          "require_approval": require_approval,
+                          "allowed_caller": allowed_caller or ""})
 
     def secret_fetch(self, handle: str, reason: str = "") -> dict:
         """Receive {"value": ...} for a handle. May block while a required

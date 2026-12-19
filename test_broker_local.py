@@ -11,6 +11,7 @@ Run:  python3 test_broker_local.py
 import json
 import os
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
@@ -115,6 +116,43 @@ def main() -> int:
               any(e["handle"] == gated for e in
                   sa.secret_list().get("secrets", [])))
         sa.secret_revoke("all")
+
+        # -- caller binding (allowed_caller) --------------------------------
+        r = sa.secret_store("bound", label="bound", ttl_s=60,
+                            allowed_caller=r"^vaultfetcher\(")
+        check("store with allowed_caller ok", r.get("ok"))
+        bound = r.get("handle", "")
+        r = sa.secret_fetch(bound, reason="wrong process")
+        check("foreign caller refused", r.get("status") == "caller_denied"
+              and "value" not in r)
+        check("refused fetch does not consume entry",
+              any(e["handle"] == bound for e in
+                  sa.secret_list().get("secrets", [])))
+        listed = {e["handle"]: e for e in sa.secret_list()["secrets"]}
+        check("list shows binding metadata",
+              listed[bound]["allowed_caller"] == r"^vaultfetcher\(")
+        r = sa.secret_store("x", label="bad regex", allowed_caller="((")
+        check("invalid regex refused at store", not r.get("ok")
+              and "regex" in r.get("detail", ""))
+        # a process whose comm matches the binding CAN fetch: symlink the
+        # interpreter so /proc/pid/comm reads "vaultfetcher"
+        fetcher = os.path.join(tmp, "vaultfetcher")
+        os.symlink(sys.executable, fetcher)
+        script = os.path.join(tmp, "fetch.py")
+        with open(script, "w") as fh:
+            fh.write("import os,sys\n"
+                     f"sys.path.insert(0, {HERE!r})\n"
+                     "from safeapproval_client import SafeApproval\n"
+                     "r = SafeApproval().secret_fetch(sys.argv[1])\n"
+                     "print('FETCHED' if r.get('ok') and r.get('value')"
+                     " == 'bound' else 'NO:' + str(r.get('status')))\n")
+        out = subprocess.run([fetcher, script, bound], capture_output=True,
+                             text=True, timeout=15,
+                             env={**os.environ,
+                                  "SAFEAPPROVAL_SOCKET":
+                                      srv.app.cfg["socket_path"]})
+        check("bound caller can fetch", "FETCHED" in out.stdout,
+              (out.stdout + out.stderr).strip()[:80])
 
         # -- generic approval dispatch (no relay → matrix fallback error) -----
         r = sa.request_approval("deploy to prod", reason="smoke test")
