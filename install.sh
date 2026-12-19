@@ -68,11 +68,13 @@ fi
 
 echo "→ config + api key in /etc/safeapproval (created once, then preserved)"
 sudo install -d -m 0750 /etc/safeapproval
-if [ ! -f /etc/safeapproval/config.json ]; then
+# NB: /etc/safeapproval is 0750 root → plain [ -f ] as the user cannot see
+# into it and would wrongly treat everything as missing. Always sudo test.
+if ! sudo test -f /etc/safeapproval/config.json; then
   sudo install -m 0640 "$DIR/daemon_config.example.json" /etc/safeapproval/config.json
   echo "  created /etc/safeapproval/config.json — review it (sudoedit)"
 fi
-if [ ! -f /etc/safeapproval/api_key ]; then
+if ! sudo test -s /etc/safeapproval/api_key; then
   if [ -f "$DIR/secrets/api_key" ]; then
     sudo install -m 0600 "$DIR/secrets/api_key" /etc/safeapproval/api_key
     echo "  imported secrets/api_key → /etc/safeapproval/api_key"
