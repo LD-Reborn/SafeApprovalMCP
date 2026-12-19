@@ -1,4 +1,4 @@
 {
-  "socket_path": "/run/interactivesudo/agent.sock",
+  "socket_path": "/run/safeapproval/agent.sock",
   "desktop_notify": true
 }

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""approved — blind approval relay for InteractiveSudoMCP (runs on the server).
+"""approved — blind approval relay for SafeApproval (runs on the server).
 
 The client (your PC) connects out over WSS and registers a pending sudo
 request; this service only ever sees opaque metadata and an E2EE blob it

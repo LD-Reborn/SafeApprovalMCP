@@ -1,5 +1,5 @@
 """approve_client.py — WSS approval channel + E2EE helpers for the
-InteractiveSudo root daemon (client side of approve_server.py).
+SafeApproval root daemon (client side of approve_server.py).
 
 The daemon owns exactly one persistent connection to the approval server
 (wss://approve.<host>/ws/v1/client). Registration is authenticated with a
@@ -263,7 +263,7 @@ class ApproveChannel(threading.Thread):
         ch.revoke(rid); ch.report(rid, status)
     """
 
-    def __init__(self, url: str, psk: str, client_label: str = "interactivesudo",
+    def __init__(self, url: str, psk: str, client_label: str = "safeapproval",
                  log=print):
         super().__init__(daemon=True, name="approve-channel")
         self.url = url

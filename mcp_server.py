@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""InteractiveSudoMCP — human-in-the-loop root for coding agents.
+"""SafeApproval — human-in-the-loop root for coding agents.
 
 Architecture (v3)
 -----------------
@@ -22,12 +22,21 @@ Two roles + an approval relay:
 MCP tools (stdio):
   sudo_run(command, reason, timeout_s, secret_vars)  Ask, then run as root.
   sudo_status()                                      Daemon health, grants.
+  request_approval(title, reason, secret_vars)       Ask, run nothing.
+  approval_secrets(action, handle)                   List/revoke vault entries.
 
 CLI (user side):
   mcp_server.py status            Daemon status + recent history.
   mcp_server.py history [-n N]    Recent completed requests.
   mcp_server.py cancel  [id|last] Cancel a pending request.
-  mcp_server.py revoke  [list|all|auto|secrets|<id>]  Grants, windows, retained secrets.
+  mcp_server.py revoke  [list|all|auto|secrets|vault|<id>]  Grants, windows, retained secrets, vault.
+  mcp_server.py secrets           Live vault entries (metadata only).
+
+Other MCP servers integrate over the daemon socket with
+safeapproval_client.py: request_approval(...) gates anything they need
+gated, secret_store(...)/secret_fetch(handle) relays values between
+processes (root RAM only, single-use, optional per-fetch approval) so
+secrets never pass through chat or the agent's context.
 
 How it works (URL approval, the default)
 ----------------------------------------
@@ -98,17 +107,17 @@ from pathlib import Path
 PROJECT_DIR = Path(__file__).resolve().parent
 
 USER_DEFAULTS: dict = {
-    "socket_path": "/run/interactivesudo/agent.sock",
+    "socket_path": "/run/safeapproval/agent.sock",
     "desktop_notify": True,
 }
 
 DAEMON_DEFAULTS: dict = {
     "webhooker_url": "http://localhost:8080",
     "bot_name": "mybot",
-    "api_key_file": "/etc/interactivesudo/api_key",
-    "socket_path": "/run/interactivesudo/agent.sock",
+    "api_key_file": "/etc/safeapproval/api_key",
+    "socket_path": "/run/safeapproval/agent.sock",
     "socket_group": "operator",    # group allowed to talk to the daemon
-    "state_dir": "/var/lib/interactivesudo",
+    "state_dir": "/var/lib/safeapproval",
     "poll_interval_s": 1.5,
     "wait_timeout_s": 600,          # how long to wait for 👍/👎
     "remind_after_s": 300,          # Matrix mention ping after this (0 = off)
@@ -118,7 +127,7 @@ DAEMON_DEFAULTS: dict = {
     "max_pending": 5,               # refuse new requests beyond this many
     # --- v3 URL approval (approve_server.py relay) ---
     "approve_url": "",              # e.g. wss://approve.example.com/ws/v1/client
-    "approve_psk_file": "/etc/interactivesudo/approve_psk",
+    "approve_psk_file": "/etc/safeapproval/approve_psk",
     "approve_user": "operator",     # account whose password approves
     "approve_ttl_s": 300,           # link lifetime; also the wait deadline
     "approve_remind_s": 180,        # Matrix mention ping (0 = off)
@@ -129,6 +138,11 @@ DAEMON_DEFAULTS: dict = {
     # sudo request for the window, "thumbsup" = 👍/yes in Matrix approves
     # for the window — remove them here to forbid these modes entirely.
     "allow_scopes": ["same", "all", "thumbsup"],
+    # --- cross-server secret relay ("vault", memory-only) ---
+    "vault_ttl_s": 300,               # default lifetime of a stored value
+    "vault_max_ttl_s": 3600,          # cap for a requested ttl
+    "vault_max_entries": 16,          # concurrent entries
+    "vault_max_value_chars": 65536,   # size cap per value
     "denylist": [
         "mkfs",
         "dd if=",
@@ -242,9 +256,15 @@ def utc_stamp() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _load_cfg(defaults: dict, env_var: str, default_path: str) -> dict:
+def _load_cfg(defaults: dict, env_var, default_path: str) -> dict:
     cfg = dict(defaults)
-    path = Path(os.environ.get(env_var, "") or default_path)
+    names = (env_var,) if isinstance(env_var, str) else tuple(env_var)
+    override = ""
+    for name in names:
+        override = os.environ.get(name, "")
+        if override:
+            break
+    path = Path(override or default_path)
     if path.exists():
         try:
             user_cfg = json.loads(path.read_text())
@@ -257,12 +277,14 @@ def _load_cfg(defaults: dict, env_var: str, default_path: str) -> dict:
 
 
 def load_user_config() -> dict:
-    return _load_cfg(USER_DEFAULTS, "SUDOMCP_CONFIG", str(PROJECT_DIR / "config.json"))
+    return _load_cfg(USER_DEFAULTS, ("SAFEAPPROVAL_CONFIG", "SUDOMCP_CONFIG"),
+                     str(PROJECT_DIR / "config.json"))
 
 
 def load_daemon_config() -> dict:
-    return _load_cfg(DAEMON_DEFAULTS, "SUDOMCP_DAEMON_CONFIG",
-                     "/etc/interactivesudo/config.json")
+    return _load_cfg(DAEMON_DEFAULTS,
+                     ("SAFEAPPROVAL_DAEMON_CONFIG", "SUDOMCP_DAEMON_CONFIG"),
+                     "/etc/safeapproval/config.json")
 
 
 # ---------------------------------------------------------------------------
@@ -444,13 +466,23 @@ class ClientGone(Exception):
 class PendingRequest:
     def __init__(self, request_id: str, argv: list[str], reason: str,
                  timeout_s, secret_names: list[str] | None = None,
-                 secret_hints: dict[str, str] | None = None):
+                 secret_hints: dict[str, str] | None = None,
+                 purpose: str = "exec", title: str = ""):
         self.id = request_id
         self.argv = argv
         self.reason = reason
         self.timeout_s = timeout_s
         self.secret_names = secret_names or []
         self.secret_hints = secret_hints or {}
+        # "exec"  — sudo_run: approval gates a root command execution
+        # "approve" — approval only (other MCP servers gating anything they
+        #             need gated, secret retrievals): nothing is executed,
+        #             the result is the verdict itself
+        self.purpose = purpose
+        # display text for approval-only requests (no command exists)
+        self.title = title
+        # process that asked for this (unix socket peer, best effort)
+        self.caller = ""
         self.ts = utc_stamp()
         self.cancel = threading.Event()
         # base64url SPKI of the page's ephemeral result key (set from the
@@ -460,6 +492,16 @@ class PendingRequest:
         # URL contains the token + the key as fragment for the human
         self.auto_view_key: bytes | None = None
         self.auto_view_url = ""
+
+    @property
+    def tag(self) -> str:
+        """Human-facing label for notices: sudo command vs bare approval."""
+        return "sudo" if self.purpose == "exec" else "approval"
+
+
+def new_request_id(prefix: str = "s") -> str:
+    return (prefix + "-" + datetime.now().strftime("%Y%m%d-%H%M%S")
+            + "-" + os.urandom(2).hex())
 
 
 class Daemon:
@@ -484,7 +526,7 @@ class Daemon:
                                        f"{cfg['approve_psk_file']}")
                 self.channel = approve_client.ApproveChannel(
                     cfg["approve_url"].strip(), psk,
-                    client_label=f"interactivesudo@{socket.gethostname()}",
+                    client_label=f"safeapproval@{socket.gethostname()}",
                     log=log)
                 self.channel.start()
             except Exception as exc:
@@ -503,6 +545,12 @@ class Daemon:
         self.auto_all: dict | None = None
         self.thumbsup: dict | None = None
         self.secret_store: dict | None = None
+        # cross-server secret relay (memory-only): one MCP server stores a
+        # value and gets a handle; another fetches the value by handle
+        # (optionally gated by an approval round). Values live only in root
+        # RAM, expire, are single-use by default — and never pass through
+        # chat or the agent's context.
+        self.vault: dict[str, dict] = {}
 
     # -- history ----------------------------------------------------------
 
@@ -646,7 +694,7 @@ class Daemon:
     def run_flow(self, p: PendingRequest, emit) -> dict:
         cfg = self.cfg
         t0 = time.monotonic()
-        cmd = cmdline_of(p.argv)
+        cmd = cmdline_of(p.argv) or p.title or "(approval request)"
 
         def result(extra: dict) -> dict:
             out = {"request_id": p.id, "command": cmd,
@@ -655,15 +703,17 @@ class Daemon:
             return out
 
         joined = " ".join(p.argv)
-        for pattern in cfg.get("denylist") or []:
-            if pattern and pattern in joined:
-                log(f"{p.id}: refused by denylist pattern {pattern!r}")
-                return result({
-                    "ok": False, "status": "refused_by_policy",
-                    "detail": f"command matches denylist pattern {pattern!r} — "
-                              "denied without asking. Fix the command or adjust "
-                              "the denylist in /etc/interactivesudo/config.json.",
-                })
+        if p.purpose == "exec":
+            for pattern in cfg.get("denylist") or []:
+                if pattern and pattern in joined:
+                    log(f"{p.id}: refused by denylist pattern {pattern!r}")
+                    return result({
+                        "ok": False, "status": "refused_by_policy",
+                        "detail": f"command matches denylist pattern "
+                                  f"{pattern!r} — denied without asking. Fix "
+                                  "the command or adjust the denylist in "
+                                  "/etc/safeapproval/config.json.",
+                    })
 
         # time-limited "approve everything" window (enabled on the approval
         # page): run without a new approval round; the denylist check above
@@ -673,6 +723,16 @@ class Daemon:
         if auto is not None:
             log(f"{p.id}: auto-approve window active — running without "
                 f"asking")
+            if p.purpose != "exec":
+                # approval-only request riding the window: no command, no
+                # output view — just record the verdict
+                self.wh.send_notice(
+                    f"⚡ approval {p.id} auto-approved (time window): "
+                    f"{cap(cmd, 300)}")
+                return self._finish_approval(
+                    p, result, auto,
+                    approver="auto-approve window (password verified)",
+                    scope="auto-all", source="auto-all")
             # No approval page exists on this path. An E2EE *view* is
             # registered on the relay instead (command + full output,
             # sealed to a key that travels in the URL fragment only); the
@@ -910,6 +970,8 @@ class Daemon:
     def grant_revoke(self, arg: str) -> dict:
         self.sweep_grants()
         arg = (arg or "all").strip()
+        if arg in ("vault", "vault-all"):
+            return self.vault_revoke("all")
         window_args = ("all", "auto", "auto-all", "thumbsup")
         with self.lock:
             n = 0
@@ -1056,11 +1118,152 @@ class Daemon:
             text = text.replace(v, "[REDACTED]")
         return text
 
+    # -- cross-server secret relay ("vault") ---------------------------------
+    #
+    # Integration point for OTHER MCP servers: one process stores an opaque
+    # value and receives a handle; another process fetches the value by
+    # handle (optionally only after a fresh approval round on the approval
+    # page). The value moves daemon→process over the agent socket only —
+    # never through chat, never into the agent's context, never into logs
+    # or history (those carry labels/metadata only).
+
+    def sweep_vault(self) -> None:
+        now = time.time()
+        with self.lock:
+            for h in [h for h, e in self.vault.items() if e["expires"] < now]:
+                self.vault.pop(h, None)
+                log(f"vault: {h} expired")
+
+    def vault_store(self, msg: dict, caller: str) -> dict:
+        cfg = self.cfg
+        value = msg.get("value")
+        if not isinstance(value, str) or not value:
+            return {"ok": False, "status": "error",
+                    "detail": "value must be a non-empty string"}
+        if len(value) > int(cfg.get("vault_max_value_chars") or 65536):
+            return {"ok": False, "status": "error",
+                    "detail": "value too large for the vault"}
+        label = re.sub(r"[\x00-\x1f\x7f]+", " ",
+                       str(msg.get("label") or "secret")).strip()[:120]
+        ttl = msg.get("ttl_s")
+        try:
+            ttl = float(cfg.get("vault_ttl_s") or 300) if ttl in (None, "") \
+                else min(max(float(ttl), 5.0),
+                         float(cfg.get("vault_max_ttl_s") or 3600))
+        except (TypeError, ValueError):
+            ttl = float(cfg.get("vault_ttl_s") or 300)
+        one_time = bool(msg.get("one_time", True))
+        require = bool(msg.get("require_approval", False))
+        self.sweep_vault()
+        with self.lock:
+            if len(self.vault) >= int(cfg.get("vault_max_entries") or 16):
+                return {"ok": False, "status": "error",
+                        "detail": "vault is full — wait for entries to "
+                                  "expire or revoke them "
+                                  "('mcp_server.py revoke vault all')"}
+            handle = "sec-" + os.urandom(8).hex()
+            self.vault[handle] = {
+                "value": value, "label": label,
+                "expires": time.time() + ttl, "created": utc_stamp(),
+                "reads": 0, "one_time": one_time,
+                "require_approval": require,
+                "stored_by": caller, "fetched_by": "",
+            }
+        log(f"vault: stored {handle} ({label!r}, {int(ttl)}s, "
+            f"one_time={one_time}, approval={require}) by {caller}")
+        return {"ok": True, "status": "stored", "handle": handle,
+                "label": label, "ttl_s": int(ttl), "one_time": one_time,
+                "require_approval": require}
+
+    def vault_entry(self, handle: str) -> dict | None:
+        self.sweep_vault()
+        with self.lock:
+            e = self.vault.get(handle)
+            return dict(e) if e else None
+
+    def vault_take(self, handle: str, caller: str, reason: str) -> dict:
+        """Release (and usually consume) one vault entry. Call only after
+        any required approval round passed."""
+        with self.lock:
+            e = self.vault.get(handle)
+            if e is None or e["expires"] < time.time():
+                return {"ok": False, "status": "not_found",
+                        "detail": f"no live vault entry {handle!r} (unknown, "
+                                  "expired, or already used)"}
+            if e["one_time"]:
+                self.vault.pop(handle, None)
+            else:
+                e["reads"] += 1
+                e["fetched_by"] = caller
+        self.append_history({"ts": utc_stamp(), "id": handle,
+                             "kind": "secret",
+                             "command": f"secret '{e['label']}'",
+                             "reason": cap(reason, 300),
+                             "status": "fetched", "approver": caller,
+                             "source": "vault"})
+        log(f"vault: {handle} fetched by {caller}"
+            + (" (one-time, dropped)" if e["one_time"] else ""))
+        return {"ok": True, "status": "fetched", "value": e["value"],
+                "label": e["label"], "one_time": e["one_time"]}
+
+    def vault_list(self) -> list[dict]:
+        """Metadata only — values are never listed, to anyone."""
+        self.sweep_vault()
+        now = time.time()
+        with self.lock:
+            return [{"handle": h, "label": e["label"],
+                     "expires_in_s": max(0, int(e["expires"] - now)),
+                     "one_time": e["one_time"],
+                     "require_approval": e["require_approval"],
+                     "reads": e["reads"], "created": e["created"],
+                     "stored_by": e["stored_by"],
+                     "fetched_by": e["fetched_by"]}
+                    for h, e in self.vault.items()]
+
+    def vault_revoke(self, handle: str) -> dict:
+        handle = (handle or "all").strip()
+        self.sweep_vault()
+        with self.lock:
+            if handle == "all":
+                n = len(self.vault)
+                self.vault.clear()
+                return {"ok": True, "revoked": n}
+            hits = [h for h in self.vault if h.startswith(handle)]
+            if len(hits) != 1:
+                return {"ok": False,
+                        "detail": f"vault entry {handle!r} not unique/"
+                                  f"unknown ({len(hits)} hits)"}
+            self.vault.pop(hits[0], None)
+            return {"ok": True, "revoked": 1, "handle": hits[0]}
+
+    # -- approval-only verdict -------------------------------------------------
+
+    def _finish_approval(self, p: PendingRequest, result, secrets_d: dict,
+                         approver: str, scope: str, source: str) -> dict:
+        """Approval-only request (other MCP servers gating anything they
+        need gated): record the verdict and return it — nothing runs."""
+        self.append_history({"ts": utc_stamp(), "id": p.id,
+                             "kind": "approval", "command": p.title,
+                             "reason": p.reason, "status": "approved",
+                             "approver": approver, "scope": scope,
+                             "source": source, "caller": p.caller})
+        log(f"{p.id}: approved (approval-only, via {approver})")
+        out = {"ok": True, "status": "approved", "approver": approver,
+               "scope": scope}
+        if p.secret_names:
+            # values the approver typed on the page: hand them to the
+            # requesting process (the point of a prompted secret)
+            out["secrets"] = {n: secrets_d.get(n, "")
+                              for n in p.secret_names}
+        return result(out)
+
     # -- URL approval (v3) ---------------------------------------------------
 
     def announce_url(self, p: PendingRequest, url: str,
                      ttl: int) -> tuple[str, str]:
         esc = html.escape
+        kind_word = "sudo" if p.purpose == "exec" else "approval"
+        subject = "command" if p.purpose == "exec" else "details"
         # 👍 approves only while a thumbs-up window is live AND the request
         # can run from it: secret-var requests need retained values (page
         # checkbox), otherwise only the link approves.
@@ -1075,16 +1278,16 @@ class Daemon:
             deny_txt = "👎 on this message = deny · 👍 is ignored here"
             deny_html = "👎 on this message = deny · 👍 is ignored here."
         plain = (
-            f"🔐 sudo request {p.id} — approval required\n"
+            f"🔐 {kind_word} request {p.id} — approval required\n"
             f"{url}\n"
-            "The command + reason will only be shown on the approval page; "
-            "after that, your password (E2EE, not stored).\n"
+            f"The {subject} + reason will only be shown on the approval "
+            "page; after that, your password (E2EE, not stored).\n"
             f"Expiry: {int(ttl / 60)} min · {deny_txt}"
         )
         body = (
-            f"🔐 <b>sudo request</b> <code>{esc(p.id)}</code><br>"
+            f"🔐 <b>{kind_word} request</b> <code>{esc(p.id)}</code><br>"
             f'<a href="{esc(url)}"><b>Approve in browser</b></a><br>'
-            f"<i>command + reason only on the page · password required "
+            f"<i>{subject} + reason only on the page · password required "
             f"(E2EE) · expires in {int(ttl / 60)} min</i><br>"
             f"{deny_html}"
         )
@@ -1096,10 +1299,11 @@ class Daemon:
         ttl = int(cfg.get("approve_ttl_s") or 300)
 
         # "this command again" grant → password check, no new approval round
-        gkey = self.grant_key(p.argv)
+        # (command grants are meaningless for approval-only requests)
+        gkey = self.grant_key(p.argv) if p.purpose == "exec" else ""
         self.sweep_grants()
         with self.lock:
-            grant = self.grants.get(gkey)
+            grant = self.grants.get(gkey) if gkey else None
         if grant:
             if verify_login_password(cfg["approve_user"], grant["password"]):
                 log(f"{p.id}: active grant matches — running without "
@@ -1199,7 +1403,7 @@ class Daemon:
                                   {"detail": "approval relay connection "
                                              f"lost: {ev.get('detail')}"})
                 if op == "expired":
-                    self.wh.send_notice(f"⌛ sudo {p.id} expired unused")
+                    self.wh.send_notice(f"⌛ {p.tag} {p.id} expired unused")
                     return finish("expired",
                                   {"detail": f"link unused; nobody approved "
                                              f"within {cfg['approve_ttl_s']}s"},
@@ -1211,7 +1415,7 @@ class Daemon:
                         f"payload={'yes' if ev.get('payload') else 'no'} "
                         f"scope={ev.get('scope')!r}")
                     if ev.get("decision") == "deny":
-                        self.wh.send_notice(f"🚫 sudo {p.id} denied on "
+                        self.wh.send_notice(f"🚫 {p.tag} {p.id} denied on "
                                             f"the approval page")
                         return finish("denied", {"approver": "approval page"},
                                       {"ts": utc_stamp(), "id": p.id,
@@ -1223,7 +1427,7 @@ class Daemon:
                     if (isinstance(verdict, tuple) and len(verdict) == 2
                             and verdict[0] == "denied"):
                         # ("denied", reason): crypto/identity failure
-                        self.wh.send_notice(f"🚫 sudo {p.id} rejected: "
+                        self.wh.send_notice(f"🚫 {p.tag} {p.id} rejected: "
                                             f"{verdict[1]}")
                         return finish("denied",
                                       {"detail": verdict[1],
@@ -1231,6 +1435,17 @@ class Daemon:
                     password, secrets_d, kind, minutes, keep = verdict
                     scope_str = "once" if kind == "once" \
                         else f"{kind}:{minutes}"
+                    if p.purpose != "exec" and kind != "once":
+                        # no command runs here — a window scope chosen on an
+                        # approval-only request would arm a sudo-wide window
+                        # from a page that never showed a command: refuse it
+                        log(f"{p.id}: scope {scope_str} requested on "
+                            f"approval-only request — downgraded to once")
+                        self.wh.send_notice(
+                            f"🔐 {p.id}: scope ignored (nothing was executed "
+                            f"to approve) — recorded as once-only")
+                        kind, minutes, keep = "once", 0, False
+                        scope_str = "once"
                     if kind == "same":
                         self.store_grant(gkey, password, secrets_d, minutes,
                                          cmd)
@@ -1242,6 +1457,12 @@ class Daemon:
                         self.store_secrets(p, secrets_d, minutes)
                     if not p.result_ek:
                         ch.report(p.id, "done")  # legacy page, no results
+                    if p.purpose != "exec":
+                        return self._finish_approval(
+                            p, result, secrets_d,
+                            approver=f"{cfg['approve_user']} via approve link "
+                                     f"(password verified)",
+                            scope=scope_str, source="url")
                     return self.execute(
                         p, result, secrets_d,
                         approver=f"{cfg['approve_user']} via approve link "
@@ -1267,8 +1488,13 @@ class Daemon:
             if decision == "approve":
                 log(f"{p.id}: approved via Matrix by {actor} "
                     f"(thumbs-up mode)")
-                self.wh.send_notice(f"👍 sudo {p.id} approved via Matrix "
+                self.wh.send_notice(f"👍 {p.tag} {p.id} approved via Matrix "
                                     f"by {actor} (thumbs-up mode)")
+                if p.purpose != "exec":
+                    return self._finish_approval(
+                        p, result, retained or {},
+                        approver=f"{actor} via Matrix 👍 (thumbs-up mode)",
+                        scope="thumbsup", source="matrix-thumbsup")
                 return self.execute(p, result, retained or {},
                                     approver=f"{actor} via Matrix 👍 "
                                              f"(thumbs-up mode)",
@@ -1277,7 +1503,7 @@ class Daemon:
                                     source="matrix-thumbsup")
             if decision == "deny":
                 ch.revoke(p.id)
-                self.wh.send_notice(f"🚫 sudo {p.id} denied via Matrix "
+                self.wh.send_notice(f"🚫 {p.tag} {p.id} denied via Matrix "
                                     f"by {actor}")
                 return finish("denied", {"approver": actor},
                               {"ts": utc_stamp(), "id": p.id, "command": cmd,
@@ -1328,7 +1554,7 @@ class Daemon:
                      if k in p.secret_names and SECRET_NAME_RE.fullmatch(k)}
         if not verify_login_password(cfg["approve_user"], password):
             log(f"{p.id}: password check failed")
-            self.wh.send_notice(f"🔐 sudo {p.id}: wrong password rejected")
+            self.wh.send_notice(f"🔐 {p.tag} {p.id}: wrong password rejected")
             ch.report(p.id, "auth_failed")
             return None
         scope = str(blob.get("scope") or "once")
@@ -1336,7 +1562,7 @@ class Daemon:
         if kind == "once" and scope != "once":
             log(f"{p.id}: scope {scope!r} not allowed by allow_scopes or "
                 f"malformed — running once")
-            self.wh.send_notice(f"🔐 sudo {p.id}: scope {scope!r} not "
+            self.wh.send_notice(f"🔐 {p.tag} {p.id}: scope {scope!r} not "
                                 f"permitted by daemon config — approved "
                                 f"once only")
         p.result_ek = str(blob.get("result_ek") or "")[:4096]
@@ -1391,10 +1617,14 @@ class Daemon:
             self.append_history({"ts": utc_stamp(), "id": p.id, "command": cmd,
                                  "reason": p.reason, "status": "denied",
                                  "approver": actor})
-            self.wh.send_notice(f"🚫 sudo {p.id} denied by {actor or 'user'}")
+            self.wh.send_notice(f"🚫 {p.tag} {p.id} denied by {actor or 'user'}")
             log(f"{p.id}: denied by {actor}")
             return result({"ok": False, "status": "denied", "approver": actor})
 
+        if p.purpose != "exec":
+            return self._finish_approval(p, result, {},
+                                         approver=f"{actor} via Matrix 👍",
+                                         scope="once", source="matrix")
         return self.execute(p, result, {},
                             approver=f"{actor} via Matrix 👍",
                             source="matrix")
@@ -1403,7 +1633,9 @@ class Daemon:
 
     def status(self) -> dict:
         with self.lock:
-            pend = [{"id": p.id, "command": cmdline_of(p.argv),
+            pend = [{"id": p.id,
+                     "command": cmdline_of(p.argv) or p.title,
+                     "kind": p.purpose,
                      "reason": p.reason, "ts": p.ts}
                     for p in self.pending.values()]
         wh = {"url": self.cfg["webhooker_url"], "ok": False}
@@ -1424,6 +1656,7 @@ class Daemon:
                 "pending": pend,
                 "approval_relay": relay,
                 "grants": self.grant_list(),
+                "vault": self.vault_list(),
                 "recent_history": self.tail_history(5),
                 "webhooker": wh}
 
@@ -1481,9 +1714,57 @@ class Handler(socketserver.StreamRequestHandler):
                                    "grants": app.grant_list()}})
         elif op == "revoke_grants":
             self.reply({"result": app.grant_revoke(str(msg.get("id") or ""))})
+        elif op == "approve":
+            self.handle_approve(app, msg)
+        elif op == "secret_store":
+            self.reply({"result": app.vault_store(msg, self.peer_label())})
+        elif op == "secret_fetch":
+            self.handle_secret_fetch(app, msg)
+        elif op == "secret_list":
+            self.reply({"result": {"ok": True,
+                                   "secrets": app.vault_list()}})
+        elif op == "secret_revoke":
+            self.reply({"result": app.vault_revoke(
+                str(msg.get("handle") or "all"))})
         else:
             self.reply({"result": {"ok": False, "status": "error",
                                    "detail": f"unknown op {op!r}"}})
+
+    def peer_label(self) -> str:
+        """'comm(pid,uid)' of the process on the other end of the socket
+        (SO_PEERCRED) — audit info for vault stores/fetches. Best effort."""
+        try:
+            import struct
+            pid, uid, _gid = struct.unpack(
+                "iii", self.connection.getsockopt(socket.SOL_SOCKET,
+                                                  socket.SO_PEERCRED, 12))
+            try:
+                comm = Path(f"/proc/{pid}/comm").read_text().strip()
+            except OSError:
+                comm = "?"
+            return f"{comm}(pid={pid},uid={uid})"
+        except Exception:
+            return "unknown"
+
+    def _register_and_run(self, app, p) -> dict | None:
+        """Register a pending request, run the flow, unregister. Returns
+        the result dict, or None if nobody is left to receive it."""
+        with app.lock:
+            if len(app.pending) >= int(app.cfg.get("max_pending") or 5):
+                return {"ok": False, "status": "error",
+                        "detail": f"too many pending requests "
+                                  f"(>= {app.cfg.get('max_pending')})"}
+            app.pending[p.id] = p
+            app.last_id = p.id
+        try:
+            res = app.run_flow(p, self.emit)
+        except ClientGone:
+            p.cancel.set()
+            return None  # nobody left to talk to
+        finally:
+            with app.lock:
+                app.pending.pop(p.id, None)
+        return res
 
     def handle_run(self, app: Daemon, msg: dict) -> None:
         try:
@@ -1492,8 +1773,6 @@ class Handler(socketserver.StreamRequestHandler):
             self.reply({"result": {"ok": False, "status": "error",
                                    "detail": str(exc)}})
             return
-        request_id = ("s-" + datetime.now().strftime("%Y%m%d-%H%M%S")
-                      + "-" + os.urandom(2).hex())
         secret_names, secret_hints = normalize_secret_names(
             msg.get("secret_vars"))
         if sum(len(a) for a in argv) > 8000:
@@ -1501,27 +1780,74 @@ class Handler(socketserver.StreamRequestHandler):
                                    "detail": "command too long for the "
                                              "approval page (>8000 chars)"}})
             return
-        p = PendingRequest(request_id, argv, str(msg.get("reason") or ""),
+        p = PendingRequest(new_request_id("s"), argv,
+                           str(msg.get("reason") or ""),
                            msg.get("timeout_s"), secret_names, secret_hints)
-        with app.lock:
-            if len(app.pending) >= int(app.cfg.get("max_pending") or 5):
-                self.reply({"result": {
-                    "ok": False, "status": "error",
-                    "detail": f"too many pending requests "
-                              f"(>= {app.cfg.get('max_pending')})"}})
-                return
-            app.pending[request_id] = p
-            app.last_id = request_id
-        try:
-            res = app.run_flow(p, self.emit)
-        except ClientGone:
-            p.cancel.set()
-            res = None  # nobody left to talk to
-        finally:
-            with app.lock:
-                app.pending.pop(request_id, None)
+        res = self._register_and_run(app, p)
         if res is not None:
             self.reply({"result": res})
+
+    def handle_approve(self, app: Daemon, msg: dict) -> None:
+        """Approval-only request for other MCP servers (or the agent): the
+        human approves/denies via the normal approval flow, nothing is
+        executed. Optional secret_vars are typed on the page and returned
+        to the requesting process with the verdict."""
+        title = re.sub(r"[\x00-\x1f\x7f]+", " ",
+                       str(msg.get("title") or "approval request")).strip()
+        if not title:
+            self.reply({"result": {"ok": False, "status": "error",
+                                   "detail": "title must not be empty"}})
+            return
+        if len(title) > 300:
+            self.reply({"result": {"ok": False, "status": "error",
+                                   "detail": "title too long (max 300 "
+                                             "chars)"}})
+            return
+        secret_names, secret_hints = normalize_secret_names(
+            msg.get("secret_vars"))
+        p = PendingRequest(new_request_id("a"), [],
+                           str(msg.get("reason") or "")[:2000],
+                           msg.get("timeout_s"), secret_names, secret_hints,
+                           purpose="approve", title=title)
+        p.caller = self.peer_label()
+        res = self._register_and_run(app, p)
+        if res is not None:
+            self.reply({"result": res})
+
+    def handle_secret_fetch(self, app: Daemon, msg: dict) -> None:
+        """Release a vault value to the fetching process. Entries stored
+        with require_approval first trigger a fresh approval round; the
+        value itself is only ever written to this socket."""
+        caller = self.peer_label()
+        handle = str(msg.get("handle") or "")
+        reason = str(msg.get("reason") or "")[:500]
+        entry = app.vault_entry(handle)
+        if entry is None:
+            self.reply({"result": {"ok": False, "status": "not_found",
+                                   "detail": f"no vault entry {handle!r} "
+                                             "(unknown, expired, or already "
+                                             "used)"}})
+            return
+        if entry["require_approval"]:
+            title = (f"🔑 release secret '{entry['label']}'"
+                     f" to {caller}")
+            why = reason or "(no reason given)"
+            p = PendingRequest(new_request_id("a"), [], why, None,
+                               purpose="approve", title=title)
+            p.caller = caller
+            res = self._register_and_run(app, p)
+            if res is None:
+                return  # client gone
+            if not res.get("ok"):
+                res["detail"] = ((res.get("detail") or
+                                  f"approval {res.get('status')}")
+                                 + " — secret not released")
+                res["status"] = "approval_" + str(res.get("status")
+                                                  or "failed")
+                self.reply({"result": res})
+                return
+        res = app.vault_take(handle, caller, reason)
+        self.reply({"result": res})
 
 
 class UnixServer(socketserver.ThreadingUnixStreamServer):
@@ -1573,8 +1899,8 @@ def daemon_call(cfg: dict, msg: dict, on_event=None) -> dict:
         s.connect(path)
     except (FileNotFoundError, ConnectionRefusedError, PermissionError) as exc:
         return {"ok": False, "status": "error",
-                "detail": f"cannot reach the interactivesudo daemon at {path}: "
-                          f"{exc} — is 'systemctl start interactivesudo' done?"}
+                "detail": f"cannot reach the safeapproval daemon at {path}: "
+                          f"{exc} — is 'systemctl start safeapproval' done?"}
     try:
         f = s.makefile("rw", encoding="utf-8")
         f.write(json.dumps(msg) + "\n")
@@ -1613,11 +1939,11 @@ def tool_sudo_run(command, reason: str = "", timeout_s=None,
         if not cfg.get("desktop_notify", True):
             return
         if e.get("event") == "pending":
-            desktop_notify(True, "InteractiveSudo — approval needed",
+            desktop_notify(True, "SafeApproval — approval needed",
                            f"{e.get('request_id')} — open the approval "
                            f"link (see Matrix)")
         elif e.get("event") == "reminding":
-            desktop_notify(True, "InteractiveSudo — still waiting",
+            desktop_notify(True, "SafeApproval — still waiting",
                            f"{e.get('request_id')}: approve via the link "
                            f"or 👎 in Matrix")
 
@@ -1636,6 +1962,33 @@ def tool_sudo_grants(action: str = "list", grant_id: str = "") -> dict:
     return daemon_call(load_user_config(), {"op": op, "id": grant_id})
 
 
+def tool_request_approval(title: str, reason: str = "",
+                          secret_vars=None) -> dict:
+    cfg = load_user_config()
+
+    def on_event(e: dict) -> None:
+        if not cfg.get("desktop_notify", True):
+            return
+        if e.get("event") == "pending":
+            desktop_notify(True, "SafeApproval — approval needed",
+                           f"{e.get('request_id')} — open the approval "
+                           f"link (see Matrix)")
+        elif e.get("event") == "reminding":
+            desktop_notify(True, "SafeApproval — still waiting",
+                           f"{e.get('request_id')}: approve via the link "
+                           f"or 👎 in Matrix")
+
+    return daemon_call(cfg, {"op": "approve", "title": str(title or ""),
+                             "reason": reason or "",
+                             "secret_vars": secret_vars or []},
+                       on_event)
+
+
+def tool_secrets(action: str = "list", handle: str = "") -> dict:
+    op = "secret_list" if action == "list" else "secret_revoke"
+    return daemon_call(load_user_config(), {"op": op, "handle": handle})
+
+
 # ---------------------------------------------------------------------------
 # MCP server (user-side)
 # ---------------------------------------------------------------------------
@@ -1645,22 +1998,28 @@ def serve() -> None:
     from mcp.server.fastmcp import FastMCP
 
     mcp = FastMCP(
-        "interactive-sudo",
+        "safeapproval",
         instructions=(
-            "Human-in-the-loop root. Use sudo_run for ANY command that needs "
-            "root. The user receives a one-time HTTPS approval link in "
-            "Matrix: they read the command there and approve with their "
-            "password (end-to-end encrypted). 👎/no on the Matrix message "
-            "denies; 👍 no longer approves — unless the user activated a "
-            "time-limited thumbs-up or auto-approve window from the "
-            "approval page (visible in sudo_status grants). Never put "
-            "secrets in command or reason — if a command needs one, "
-            "declare it in secret_vars "
+            "Human-in-the-loop approvals and a secret relay for agents. Use "
+            "sudo_run for ANY command that needs root. The user receives a "
+            "one-time HTTPS approval link in Matrix: they read the command "
+            "there and approve with their password (end-to-end encrypted). "
+            "👎/no on the Matrix message denies; 👍 no longer approves — "
+            "unless the user activated a time-limited thumbs-up or "
+            "auto-approve window from the approval page (visible in "
+            "sudo_status grants). Never put secrets in command or reason — "
+            "if a command needs one, declare it in secret_vars "
             "(\"NAME\" or \"NAME: what the user should provide\"); only "
             "declared variables appear on the approval page, where the user "
             "types the value and it is injected as an env var at exec time "
             "only (never visible to you). Put a short human-readable reason "
-            "in every call."
+            "in every call. Use request_approval to gate ANY other sensitive "
+            "action the same way (no command runs — the verdict is the "
+            "result). Other MCP servers can integrate directly over the "
+            "daemon socket via safeapproval_client.py (generic approvals + "
+            "a memory-only secret vault whose values never touch chat; "
+            "see README). This server only lists/revokes vault entries — "
+            "values are never exposed to the agent."
         ),
     )
 
@@ -1697,6 +2056,41 @@ def serve() -> None:
         thumbs-up windows), pending, recent history."""
         return tool_sudo_status()
 
+    @mcp.tool()
+    def request_approval(title: str, reason: str = "",
+                         secret_vars: list[str] | None = None) -> dict:
+        """Ask the user to approve something — WITHOUT running any command.
+
+        Use for any other sensitive action (sending something, deleting
+        something, spending money...): the user reviews title + reason on
+        the approval page and approves with their password, or denies via
+        the link / 👎 in Matrix. Returns status approved|denied|expired|...
+        — act on it. Declared secret_vars become input fields on the page;
+        their (never-visible-to-you) values come back in 'secrets' so you
+        can pass them on, e.g. to a secret_handle of desktopMCP.
+
+        Args:
+            title: what is being approved (max 300 chars, no newlines).
+            reason: short human explanation.
+            secret_vars: names the APPROVER should type in, as "NAME" or
+                "NAME: what to enter" — returned with the verdict.
+        """
+        return tool_request_approval(title, reason=reason,
+                                     secret_vars=secret_vars)
+
+    @mcp.tool()
+    def approval_secrets(action: str = "list", handle: str = "") -> dict:
+        """List or revoke relayed vault entries (other MCP servers store
+        values there for each other via safeapproval_client.py — values
+        never touch chat and are NEVER listed here, metadata only).
+
+        Args:
+            action: "list" (live entries: handle, label, expiry, who
+                stored/fetched) or "revoke" (drop one handle or "all").
+            handle: entry to revoke (with action="revoke").
+        """
+        return tool_secrets(action, handle)
+
     mcp.run(transport="stdio")
 
 
@@ -1729,6 +2123,10 @@ def cmd_status(_args) -> int:
     for g in grants:
         print(f"grant   : {g['id']}  {g['expires_in_s']}s left  "
               f"{g['command'][:60]}")
+    vault = st.get("vault") or []
+    for e in vault:
+        print(f"vault   : {e['handle']}  {e['expires_in_s']}s left  "
+              f"{e['label'][:50]}")
     pend = st.get("pending") or []
     if pend:
         print("pending requests:")
@@ -1772,19 +2170,40 @@ def cmd_revoke(args) -> int:
             print("grants: none")
         for g in grants:
             print(f"{g['id']}  {g['expires_in_s']:>5}s  {g['command'][:80]}")
+        secrets = tool_secrets("list").get("secrets") or []
+        if not secrets:
+            print("vault : none")
+        for e in secrets:
+            print(f"vault : {e['handle']}  {e['expires_in_s']:>5}s  "
+                  f"{e['label'][:60]}")
         return 0
-    res = tool_sudo_grants("revoke", "" if what == "all" else what)
+    if what.startswith("sec-"):
+        res = tool_secrets("revoke", what)
+    else:
+        res = tool_sudo_grants("revoke", "" if what == "all" else what)
     if res.get("ok"):
-        print(f"revoked {res.get('revoked')} grant(s)")
+        print(f"revoked {res.get('revoked')} grant(s)/entry(ies)")
         return 0
     print(res.get("detail") or json.dumps(res))
     return 1
 
 
+def cmd_secrets(_args) -> int:
+    secrets = tool_secrets("list").get("secrets") or []
+    if not secrets:
+        print("vault: empty")
+    for e in secrets:
+        print(f"{e['handle']}  {e['expires_in_s']:>5}s left  "
+              f"one_time={e['one_time']}  approval={e['require_approval']}  "
+              f"{e['label']}  (stored by {e['stored_by']})")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         prog="mcp_server.py",
-        description="InteractiveSudoMCP — human-in-the-loop root for agents.",
+        description="SafeApproval — human-in-the-loop approvals + secret "
+                    "relay for agents.",
     )
     sub = parser.add_subparsers(dest="cmd")
     sub.add_parser("serve", help="run the MCP stdio server (default)")
@@ -1796,8 +2215,10 @@ def main() -> int:
     p_can.add_argument("id", nargs="?", default="last")
     p_rev = sub.add_parser("revoke",
                            help="list/revoke grants + auto-approve/"
-                                "thumbs-up windows + retained secrets")
+                                "thumbs-up windows + retained secrets + "
+                                "vault entries")
     p_rev.add_argument("what", nargs="?", default="list")
+    sub.add_parser("secrets", help="list live vault entries (metadata only)")
     args = parser.parse_args()
     args.cmd = args.cmd or "serve"
     handlers = {
@@ -1807,6 +2228,7 @@ def main() -> int:
         "history": cmd_history,
         "cancel": cmd_cancel,
         "revoke": cmd_revoke,
+        "secrets": cmd_secrets,
     }
     handlers[args.cmd](args)
     return 0

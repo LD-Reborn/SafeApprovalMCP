@@ -1,11 +1,19 @@
-# InteractiveSudoMCP
+# SafeApproval
 
-Human-in-the-loop **root** for coding agents (e.g. OpenCode). The agent can
-never run a privileged command unattended: every `sudo_run` call produces a
-**single-use HTTPS approval link** and only clicking it **plus typing your
-password** makes the root daemon execute the command. The password travels
-end-to-end-encrypted; it appears nowhere else — not in chat, not in the
-agent's context, not in any log.
+Human-in-the-loop **approvals** and a **secret relay** for coding agents
+(e.g. OpenCode). The agent can never run a privileged command unattended:
+every `sudo_run` call produces a **single-use HTTPS approval link** and
+only clicking it **plus typing your password** makes the root daemon
+execute the command. The same machinery gates *any* other sensitive action
+(`request_approval`) — and other MCP servers can integrate directly to get
+approvals **and** to hand secret values to each other (store → handle →
+fetch) so the value never touches chat or any agent's context. Everything
+travels end-to-end-encrypted; passwords and relayed secrets appear nowhere
+else — not in chat, not in the agent's context, not in any log.
+
+> Renamed from **InteractiveSudo**: units, paths and env names changed
+> `interactivesudo` → `safeapproval` (`install.sh` migrates an existing
+> install; legacy `SUDOMCP_*` env vars still work).
 
 ## Architecture (v3)
 
@@ -96,6 +104,18 @@ time-limited **Thumbs-Up-Mode** from the approval page for a chosen window.
   refused on every path, windows included; the daemon's `allow_scopes`
   config forbids modes entirely.
 - **Denylist** substrings are refused before anyone is even asked.
+- **Approve anything, run nothing** — `request_approval(title, reason)`
+  gates any other sensitive action through the same link+password flow;
+  the verdict is the result. Declared `secret_vars` come back with the
+  verdict so the agent can pass them on (e.g. as a `secret_handle` of
+  desktopMCP).
+- **Cross-server secret relay ("vault")** — other MCP servers store
+  values in the daemon's RAM-only vault and pass an opaque `sec-…`
+  handle around; the value is released only to the process that fetches
+  it over the local daemon socket (single-use, TTL, optionally one human
+  approval round per fetch). Example: a Bitwarden MCP stores a login
+  password, desktopMCP fetches it and types it — the password never
+  touches chat. See [Integration](#integrating-other-mcp-servers).
 - **Legacy pure-Matrix mode** still works when `approve_url` is empty;
   `fallback_matrix_approve: true` uses it when the relay is unreachable.
 - **Client-initiated everything**: the PC needs no inbound port or cert —
@@ -106,19 +126,72 @@ time-limited **Thumbs-Up-Mode** from the approval page for a chosen window.
 | Tool | What it does |
 |---|---|
 | `sudo_run(command, reason, timeout_s?, secret_vars?)` | Ask for approval, then run as root. Returns `ok`, `exit_code`, `stdout`, `stderr` (secrets scrubbed). |
-| `sudo_status()` | Daemon health, relay connection, active grants, pending, history. |
+| `request_approval(title, reason?, secret_vars?)` | Approve anything else — nothing is executed. Returns `approved`/`denied`/`expired` (+ typed `secrets` if declared). |
+| `sudo_status()` | Daemon health, relay connection, active grants, vault entries, pending, history. |
+| `approval_secrets(action, handle?)` | List/revoke relayed vault entries — metadata only, values are never exposed to the agent. |
 
 CLI (user side; approval is never possible from the CLI by design):
 
 ```sh
-python3 mcp_server.py status          # daemon + relay + grants + recent
+python3 mcp_server.py status          # daemon + relay + grants + vault + recent
 python3 mcp_server.py history -n 10   # recent completed requests
 python3 mcp_server.py cancel last     # cancel a pending request
-python3 mcp_server.py revoke list     # grants + windows + retained secrets
+python3 mcp_server.py revoke list     # grants + windows + retained secrets + vault
 python3 mcp_server.py revoke auto     # revoke the time windows only
 python3 mcp_server.py revoke secrets  # drop retained secret values only
+python3 mcp_server.py revoke vault    # drop all relayed vault values
+python3 mcp_server.py revoke sec-ab12cd34  # drop one vault entry
 python3 mcp_server.py revoke all      # revoke windows + grants + secrets
+python3 mcp_server.py secrets         # live vault entries (metadata only)
 ```
+
+## Integrating other MCP servers
+
+Any local process the daemon's `socket_group` permits can use
+`safeapproval_client.py` (stdlib-only; deployed to
+`/usr/local/lib/safeapproval/` by `install.sh`) to talk to the daemon
+socket directly. This is how, e.g., a future Bitwarden MCP gates its own
+actions and hands passwords to the desktopMCP **without the value ever
+passing through chat, a tool result, or any model's context**:
+
+```python
+from safeapproval_client import SafeApproval
+sa = SafeApproval()                       # or SafeApproval(socket_path=…)
+
+# 1) gate anything you need gated — the human decides via link+password
+v = sa.request_approval("delete 42 mails via IMAP", reason="cleanup job")
+if not v["ok"]:
+    return "user denied"
+
+# 2) stash a secret, pass only the handle on (tool args, chat, logs — safe)
+stored = sa.secret_store(password, label="bitwarden: github login",
+                         require_approval=True)   # one approval per fetch
+# → {"handle": "sec-9f3c…", …}  — only this travels
+
+# 3) the other process fetches by handle (its own socket connection):
+got = sa.secret_fetch("sec-9f3c…", reason="typing into the login form")
+type_into_focused_window(got["value"])    # value lives for microseconds
+```
+
+- The vault is **RAM-only inside the root daemon**: values expire
+  (`vault_ttl_s`), are **single-use by default**, and are never listed,
+  logged or journalled anywhere — history stores labels, handles and the
+  fetching process (`comm(pid,uid)` from `SO_PEERCRED`) only.
+- `require_approval: true` makes each fetch run a full approval round on
+  the normal approval page ("🔑 release secret '…' to
+  firefox(pid,…)") — the strongest setting for passwords.
+- Values move **process → daemon → process** over the Unix socket. The
+  gatekeeping is the socket's file permission (`socket_group`) plus the
+  optional approval round; give only the MCP servers that need it
+  membership in that group.
+- Fetches/approvals can block for minutes (approval TTL) — run them in a
+  worker thread.
+
+**desktopMCP is already integrated**: `keyboard_type` and `a11y_set_text`
+accept a `secret_handle` instead of `text` — the value is fetched
+daemon-to-daemon and injected without ever being displayed; the consent
+dialog and tool results only ever show the label (its vendored copy of
+the client lives in `desktop_mcp/safeapproval.py`).
 
 ## Install
 
@@ -147,21 +220,21 @@ example installer (systemd unit, DNS record, certbot, vhost).
 **2) The daemon** (this machine — deliberate HUMAN sudo action):
 
 ```sh
-cd ~/.config/InteractiveSudo
+cd ~/.config/SafeApproval
 echo -n '<the same PSK>' > secrets/approve_psk   # chmod 600; removed from /etc
 ./install.sh
 ```
 
 `install.sh` deploys the daemon code root-owned to
-`/usr/local/lib/interactivesudo/`, creates `/etc/interactivesudo/`
+`/usr/local/lib/safeapproval/`, creates `/etc/safeapproval/`
 (config.json 0640, api_key + approve_psk 0600 — kept on re-runs) and
 (installs and restarts) the systemd unit.
 
-**3) Enable URL approval** in `/etc/interactivesudo/config.json`:
+**3) Enable URL approval** in `/etc/safeapproval/config.json`:
 
 ```json
 "approve_url": "wss://approve.example.com/ws/v1/client",
-"approve_psk_file": "/etc/interactivesudo/approve_psk",
+"approve_psk_file": "/etc/safeapproval/approve_psk",
 "approve_user": "yourlogin"
 ```
 
@@ -169,28 +242,31 @@ echo -n '<the same PSK>' > secrets/approve_psk   # chmod 600; removed from /etc
 `install.sh` imports them to `/etc` and tells you to delete the copies;
 rotate anything that ever landed in a chat.
 
-## Configuration (daemon, `/etc/interactivesudo/config.json`)
+## Configuration (daemon, `/etc/safeapproval/config.json`)
 
 | Key | Default | Meaning |
 |---|---|---|
 | `webhooker_url` | `http://localhost:8080` | MatrixWebhooker base URL |
-| `api_key_file` | `/etc/interactivesudo/api_key` | bot API key (root-only) |
+| `api_key_file` | `/etc/safeapproval/api_key` | bot API key (root-only) |
 | `approve_url` | *(empty = legacy mode)* | relay WSS endpoint |
-| `approve_psk_file` | `/etc/interactivesudo/approve_psk` | registration key (root-only) |
+| `approve_psk_file` | `/etc/safeapproval/approve_psk` | registration key (root-only) |
 | `approve_user` | `operator` | account whose password approves |
 | `approve_ttl_s` | `300` | link lifetime / wait deadline |
 | `approve_remind_s` | `180` | Matrix mention ping (`0` = off) |
 | `fallback_matrix_approve` | `false` | legacy 👍 if relay down |
 | `allow_scopes` | `["same","all","thumbsup"]` | scope kinds the daemon accepts; anything else runs as "once" (second check inside the E2EE blob) |
-| `socket_path` / `socket_group` | `/run/interactivesudo/agent.sock` | daemon socket |
-| `state_dir` | `/var/lib/interactivesudo` | history (root-only) |
+| `socket_path` / `socket_group` | `/run/safeapproval/agent.sock` | daemon socket |
+| `state_dir` | `/var/lib/safeapproval` | history (root-only) |
 | `wait_timeout_s` / `remind_after_s` | `600` / `300` | legacy-mode timing |
 | `command_timeout_s` | `300` | max runtime of the command |
 | `max_pending` | `5` | refuse new requests beyond this |
 | `denylist` | see file | substrings refused without asking |
+| `vault_ttl_s` / `vault_max_ttl_s` | `300` / `3600` | default / max lifetime of a relayed vault value |
+| `vault_max_entries` | `16` | concurrent vault entries |
+| `vault_max_value_chars` | `65536` | size cap per relayed value |
 
 Client (`config.json` next to `mcp_server.py`): `socket_path`,
-`desktop_notify`. Env overrides: `SUDOMCP_CONFIG`, `SUDOMCP_DAEMON_CONFIG`.
+`desktop_notify`. Env overrides: `SAFEAPPROVAL_CONFIG`, `SAFEAPPROVAL_DAEMON_CONFIG` (legacy `SUDOMCP_*` still work).
 
 ## Security model
 
@@ -234,6 +310,11 @@ Client (`config.json` next to `mcp_server.py`): `socket_path`,
   beside it; the relay is stdlib-only (Python ≥ 3.10).
 - The password must be the daemon user's actual login password; password
   policies/lockouts (`pam_faillock`) apply to failed attempts.
-- Registered in `~/.config/opencode/opencode.json` under `mcp.servers.sudo`.
-- Tests: `python3 test_e2e_local.py` (relay + channel + E2EE + page-API
-  parity through Node's WebCrypto) — no network, uses 127.0.0.1 only.
+- Registered in `~/.config/opencode/opencode.json` under
+  `mcp.servers.sudo` (the key is cosmetic — rename it to `safeapproval`
+  whenever convenient; the daemon-side unit/paths migrate via
+  `install.sh`).
+- Tests (all offline, 127.0.1 only): `test_e2e_local.py` (relay +
+  channel + E2EE + page-API parity via Node WebCrypto),
+  `test_autoview_local.py` (auto-run views), `test_broker_local.py`
+  (generic approvals + vault semantics).
