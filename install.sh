@@ -21,21 +21,32 @@ if [ -e /etc/systemd/system/interactivesudo.service ]; then
   sudo systemctl daemon-reload
   echo "  stopped + removed the old interactivesudo unit"
 fi
-if [ -d /etc/interactivesudo ]; then
+if sudo test -d /etc/interactivesudo; then
   sudo install -d -m 0750 /etc/safeapproval
   for f in config.json api_key approve_psk; do
-    if [ -f "/etc/interactivesudo/$f" ] && [ ! -f "/etc/safeapproval/$f" ]; then
-      sudo cp -p "/etc/interactivesudo/$f" "/etc/safeapproval/$f"
-      case "$f" in config.json)
-        sudo sed -i 's/interactivesudo/safeapproval/g' \
-          /etc/safeapproval/config.json ;;
-      esac
-      echo "  migrated /etc/interactivesudo/$f"
+    old="/etc/interactivesudo/$f"
+    new="/etc/safeapproval/$f"
+    sudo test -f "$old" || continue   # /etc dirs are 0750 root → sudo test
+    take=0
+    if ! sudo test -s "$new"; then
+      take=1   # missing or empty at the new location
+    elif [ "$f" = "config.json" ] \
+         && sudo cmp -s "$new" "$DIR/daemon_config.example.json"; then
+      take=1   # untouched example auto-created by an earlier run → replace
+    fi
+    if [ "$take" = "1" ]; then
+      sudo cp -p "$old" "$new"
+      if [ "$f" = "config.json" ]; then
+        sudo sed -i 's/interactivesudo/safeapproval/g' "$new"
+      fi
+      echo "  migrated $old → $new"
+    else
+      echo "  keeping existing $new"
     fi
   done
 fi
-if [ -f /var/lib/interactivesudo/history.jsonl ] \
-   && [ ! -f /var/lib/safeapproval/history.jsonl ]; then
+if sudo test -f /var/lib/interactivesudo/history.jsonl \
+   && ! sudo test -f /var/lib/safeapproval/history.jsonl; then
   sudo install -d -m 0700 /var/lib/safeapproval
   sudo cp -p /var/lib/interactivesudo/history.jsonl \
     /var/lib/safeapproval/history.jsonl
