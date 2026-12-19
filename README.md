@@ -155,6 +155,8 @@ actions and hands passwords to the desktopMCP **without the value ever
 passing through chat, a tool result, or any model's context**:
 
 ```python
+import sys
+sys.path.append("/usr/local/lib/safeapproval")   # where install.sh put it
 from safeapproval_client import SafeApproval
 sa = SafeApproval()                       # or SafeApproval(socket_path=…)
 
