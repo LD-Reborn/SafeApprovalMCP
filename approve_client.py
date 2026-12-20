@@ -290,12 +290,16 @@ class ApproveChannel(threading.Thread):
     def register(self, rid: str, command: str, reason: str,
                  secret_names: list[str], ttl_s: int,
                  secret_hints: dict[str, str] | None = None,
-                 connect_timeout: float = 10.0) -> tuple[str, object]:
+                 connect_timeout: float = 10.0,
+                 requester: str = "") -> tuple[str, object]:
         """Returns (approval_url_without_token_check, key). Raises ChannelError.
 
         secret_hints maps a declared secret name to a short explanation
         shown to the approver at that input field (display metadata only,
-        never the secret itself).
+        never the secret itself). requester is the daemon-verified identity
+        (SO_PEERCRED: comm+pid+uid+exe+cmdline) of the process that asked
+        for this approval — display-only, but unlike title/reason the
+        asking process cannot forge it.
         """
         if not self._connected.wait(connect_timeout):
             raise ChannelError("approval channel not connected")
@@ -309,6 +313,7 @@ class ApproveChannel(threading.Thread):
             self._send({"op": "register", "id": rid, "command": command,
                         "reason": reason, "secrets": secret_names,
                         "secret_hints": dict(secret_hints or {}),
+                        "requester": str(requester or "")[:300],
                         "pubkey": spki, "ttl": int(ttl_s),
                         "client": self.label})
         except ChannelError:

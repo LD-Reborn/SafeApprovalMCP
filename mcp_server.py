@@ -483,6 +483,10 @@ class PendingRequest:
         self.title = title
         # process that asked for this (unix socket peer, best effort)
         self.caller = ""
+        # richer SOCKET-VERIFIED identity of the requesting process
+        # (comm+pid+uid+exe+cmdline via SO_PEERCRED) — shown to the human;
+        # unlike title/reason the client cannot forge this field
+        self.requester = ""
         self.ts = utc_stamp()
         self.cancel = threading.Event()
         # base64url SPKI of the page's ephemeral result key (set from the
@@ -575,11 +579,16 @@ class Daemon:
     # -- Matrix -----------------------------------------------------------
 
     def announce_text(self, request_id: str, cmd: str,
-                      reason: str) -> tuple[str, str]:
+                      reason: str, requester: str = "") -> tuple[str, str]:
         esc = html.escape
+        who = (f"requested by (socket-verified): {requester}\n" if requester
+               else "")
+        who_html = (f"requested by <b>socket-verified</b>: "
+                    f"<code>{esc(requester)}</code><br>" if requester else "")
         plain = (
             f"🔐 sudo request {request_id}\n"
             f"command: {cmd}\n"
+            + who +
             f"reason: {reason or '-'}\n"
             "React 👍 on this message to approve · 👎 to deny\n"
             "(or reply: yes / no)"
@@ -587,6 +596,7 @@ class Daemon:
         body = (
             f"🔐 <b>sudo request</b> <code>{esc(request_id)}</code><br>"
             f"command: <code>{esc(cmd)}</code><br>"
+            + who_html +
             f"<i>reason: {esc(reason or '-')}</i><br>"
             "React <b>👍</b> on this message to approve, <b>👎</b> to deny "
             "(or reply <b>yes</b>/<b>no</b>)."
@@ -1305,9 +1315,15 @@ class Daemon:
         else:
             deny_txt = "👎 on this message = deny · 👍 is ignored here"
             deny_html = "👎 on this message = deny · 👍 is ignored here."
+        who = (f"requested by (socket-verified): {p.requester}\n"
+               if p.requester else "")
+        who_html = (f"requested by <b>socket-verified</b>: "
+                    f"<code>{esc(p.requester)}</code><br>"
+                    if p.requester else "")
         plain = (
             f"🔐 {kind_word} request {p.id} — approval required\n"
             f"{url}\n"
+            + who +
             f"The {subject} + reason will only be shown on the approval "
             "page; after that, your password (E2EE, not stored).\n"
             f"Expiry: {int(ttl / 60)} min · {deny_txt}"
@@ -1315,6 +1331,7 @@ class Daemon:
         body = (
             f"🔐 <b>{kind_word} request</b> <code>{esc(p.id)}</code><br>"
             f'<a href="{esc(url)}"><b>Approve in browser</b></a><br>'
+            + who_html +
             f"<i>{subject} + reason only on the page · password required "
             f"(E2EE) · expires in {int(ttl / 60)} min</i><br>"
             f"{deny_html}"
@@ -1346,7 +1363,8 @@ class Daemon:
 
         try:
             url, key = ch.register(p.id, cmd, p.reason, p.secret_names, ttl,
-                                   secret_hints=p.secret_hints)
+                                   secret_hints=p.secret_hints,
+                                   requester=p.requester)
         except Exception as exc:
             if cfg.get("fallback_matrix_approve"):
                 log(f"{p.id}: relay register failed ({exc}); "
@@ -1605,7 +1623,8 @@ class Daemon:
         cfg = self.cfg
         try:
             me = self.wh.me()
-            plain, body_html = self.announce_text(p.id, cmd, p.reason)
+            plain, body_html = self.announce_text(p.id, cmd, p.reason,
+                                                  p.requester)
             sent = self.wh.send(plain, body_html)
             room_id = sent.get("room") or me.get("room")
             watch_ids = {sent.get("event_id")} - {None, ""}
@@ -1774,6 +1793,35 @@ class Handler(socketserver.StreamRequestHandler):
         except Exception:
             return "unknown"
 
+    def peer_identity(self) -> str:
+        """peer_label() enriched with /proc facts the peer cannot forge:
+        exe symlink + cmdline. This is what the human sees as 'requested
+        by' so a look-alike approval prompt (e.g. a fake 'unlock the
+        vault' with a secret prompt) is attributable to the real asking
+        process. Best effort, capped."""
+        base = self.peer_label()
+        m = re.search(r"pid=(\d+)", base)
+        if not m:
+            return base
+        pid = m.group(1)
+        parts = [base]
+        try:
+            parts.append(f"exe={os.readlink(f'/proc/{pid}/exe')}")
+        except OSError:
+            pass
+        try:
+            argv = [a.decode("utf-8", "replace")
+                    for a in Path(f"/proc/{pid}/cmdline").read_bytes()
+                    .split(b"\0") if a]
+            if argv:
+                parts.append("cmd=" + " ".join(Path(a).name
+                                               if i else a
+                                               for i, a in enumerate(argv))
+                             [:120])
+        except OSError:
+            pass
+        return " ".join(parts)[:400]
+
     def _register_and_run(self, app, p) -> dict | None:
         """Register a pending request, run the flow, unregister. Returns
         the result dict, or None if nobody is left to receive it."""
@@ -1811,6 +1859,8 @@ class Handler(socketserver.StreamRequestHandler):
         p = PendingRequest(new_request_id("s"), argv,
                            str(msg.get("reason") or ""),
                            msg.get("timeout_s"), secret_names, secret_hints)
+        p.caller = self.peer_label()
+        p.requester = self.peer_identity()
         res = self._register_and_run(app, p)
         if res is not None:
             self.reply({"result": res})
@@ -1838,6 +1888,7 @@ class Handler(socketserver.StreamRequestHandler):
                            msg.get("timeout_s"), secret_names, secret_hints,
                            purpose="approve", title=title)
         p.caller = self.peer_label()
+        p.requester = self.peer_identity()
         res = self._register_and_run(app, p)
         if res is not None:
             self.reply({"result": res})
@@ -1880,6 +1931,7 @@ class Handler(socketserver.StreamRequestHandler):
             p = PendingRequest(new_request_id("a"), [], why, None,
                                purpose="approve", title=title)
             p.caller = caller
+            p.requester = self.peer_identity()   # the fetching consumer
             res = self._register_and_run(app, p)
             if res is None:
                 return  # client gone

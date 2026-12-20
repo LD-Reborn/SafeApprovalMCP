@@ -579,6 +579,7 @@ class Handler(BaseHTTPRequestHandler):
             "command": e.meta.get("command", ""),
             "reason": e.meta.get("reason", ""),
             "client": e.meta.get("client", ""),
+            "requester": e.meta.get("requester", ""),
             "secrets": e.meta.get("secrets", []),
             "secret_hints": e.meta.get("secret_hints", {}),
             "pubkey": e.pubkey,
@@ -888,6 +889,13 @@ def handle_register(conn: ClientConn, msg: dict) -> None:
         "secrets": secrets_names,
         "secret_hints": secret_hints,
     }
+    # socket-verified identity of the asking process, set by the DAEMON
+    # (SO_PEERCRED) — display-only, control chars stripped, length-capped;
+    # the page renders it so a look-alike request is attributable
+    requester = re.sub(r"[\x00-\x1f\x7f]+", " ",
+                       str(msg.get("requester") or "")).strip()[:300]
+    if requester:
+        meta["requester"] = requester
     if auto:
         meta["auto"] = True
     e = REGISTRY.create(rid, token, meta, pubkey, ttl)
@@ -1008,6 +1016,7 @@ PAGE = """<!doctype html>
     <p class="meta"><span id="rid"></span> &middot; <span id="client"></span>
       &middot; <span id="countwrap">l&auml;uft ab in
       <span id="count">-</span></span></p>
+    <p class="meta" id="requester" hidden></p>
     <h2>Befehl</h2>
     <pre id="cmd"></pre>
     <h2>Grund</h2>
@@ -1329,6 +1338,11 @@ async function load() {
   $('client').textContent = meta.client || '';
   $('cmd').textContent = meta.command;
   $('reason').textContent = meta.reason || '\\u2014';
+  if (meta.requester) {
+    $('requester').textContent =
+      'Anfragender (Socket-verifiziert): ' + meta.requester;
+    $('requester').hidden = false;
+  }
   document.title = 'sudo-Freigabe ' + meta.id;
   if (meta.secrets && meta.secrets.length) {
     $('secrethint').textContent = 'Dieser Befehl erh\\u00e4lt als ' +
